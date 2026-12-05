@@ -65,7 +65,6 @@ def illuminate_object(
     src_pwr: float,
     frequency: float, 
     spherical: bool = False,
-    image: bool = False, 
     small: bool = False
 ):
     """
@@ -88,9 +87,6 @@ def illuminate_object(
     spherical: bool, default: False
         If True, allows surface currents on the non-illuminated side of a spherical objects. This has negligible effect
         for large objects in the optical region, but approximates the Mie resonances.
-    image: bool, default: False
-        if True, computes the currents from the ground bounce, assuming the ground is a perfect conductor along the
-        xz plane. Assumes src_patt is already modified to represent the image.
     small: bool, default: False
         if True, object is assumed to be in either in far-field or electrically small enough that the power and phase
         from the source can be assumed to be constant for all object faces, with the exception of phase differences
@@ -109,11 +105,6 @@ def illuminate_object(
     eta0 = const.eta0
     lam0 = const.c0 / frequency
     beta = 2 * np.pi / lam0
-
-    if image:
-        # image antenna postion
-        src_pos = list(src_pos)
-        src_pos[1] = -src_pos[1]
         
     # center of each scatterer face, shape (n_cells, 3)
     obj_centers = obj.cell_centers().points
@@ -142,11 +133,6 @@ def illuminate_object(
         obj_az = np.rad2deg(np.arctan2(obj_src_p[:, 0], obj_src_p[:, 2]))
         # elevation angle of each face center above the xz plane, positive towards +y, in degrees.
         obj_el = np.rad2deg(np.arctan2(obj_src_p[:, 1], obj_src_p[:, 2]))
-
-    # mirror elevation if image. The pattern flips in elevation because the object is being illuminated by the
-    # ground bounce, which starts from the mirrored side of the antenna.
-    if image:
-        obj_el = -obj_el
 
     # evaluate tx pattern at scatterer faces, remove frequency axis. Flattened list of gain values at each objec
     # face
@@ -417,15 +403,16 @@ def monostatic_rcs(
         RCS values in rectangular polarization basis
     """
     lam0 = const.c0 / frequency
-    
-    obj_mid_p = np.average(obj.points, axis=0)
+
+    # obj positions as if the the tx antenna was at the origin
+    obj_mid_p = np.average(obj.points, axis=0) - np.array(src_pos)
     # solve radar equation for radar cross section
     #  {P_{r}={{P_{t}G_{t}} \over {4\pi r^{2}}}\sigma {{1} \over {4\pi r^{2}}}A_{\mathrm {eff} }}
     # power received
     pwr_rx = np.abs(e_rx)**2
 
     # azimuth and elevation angle object is at from antenna position
-    tx_obj_r = np.linalg.norm(obj_mid_p - src_pos)
+    tx_obj_r = np.linalg.norm(obj_mid_p)
     tx_obj_v = obj_mid_p / tx_obj_r
     tx_az, tx_el = azel_uvw(*tx_obj_v, flat=True)
     # tx antenna gain pointing towards object
@@ -614,7 +601,7 @@ def uvw_azel(az: np.ndarray, el: np.ndarray, flat: bool = False):
     w = np.cos(el_m) * np.cos(az_m)
 
     if flat or (isinstance(az, ldarray) and isinstance(el, ldarray)):
-        return az, el
+        return u, v, w
     else:
         coords = dict(az=az, el=el)
         return ldarray(u, coords=coords), ldarray(v, coords=coords), ldarray(w, coords=coords)
