@@ -1,0 +1,536 @@
+from np_struct import ldarray
+import numpy as np
+import pyvista as pv
+from copy import deepcopy as dcopy
+from scipy.spatial.transform import Rotation
+
+from __future__ import annotations
+from typing import Union, List
+
+from rfnetwork import const, core, antennas, utils
+
+class TXAntenna(ldarray):
+    """
+    Antenna with far-field pattern defined in az/el coordinate frame.
+    """
+
+    def __new__(cls, pattern: ldarray, pos: tuple, pwr: float = 1):
+
+        # Todo: convert to azel/rectangular
+        # antennas.pattern_spherical2rectangular
+        
+        pattern = antennas.translate(pattern, pos)
+
+        obj = super().__new__(cls, pattern)
+
+        return obj
+
+    def __init__(self, pos: tuple, pwr: float = 1, **kwargs):
+        self.pos = np.array(pos)
+        self.pwr = pwr
+
+    def get_image(self):
+        """
+        Get image pattern. Assumes ground plane is at y=0.
+        """
+
+        # mirror elevation if image. The pattern flips in elevation because the object is being illuminated by the
+        # ground bounce, which starts from the mirrored side of the antenna.
+        # vertical currents remain in the same direction (y-pol)
+        # horizontal currents parallel to ground flip direction in the image
+        im_patt = dcopy(self)
+        im_patt[dict(polarization="x")] = -im_patt.sel(polarization="x")
+        im_patt[dict(polarization="z")] = -im_patt.sel(polarization="z")
+        im_patt = np.flip(im_patt, axis="el")
+        im_pos = np.array(self.pos)
+        im_pos[1] *= -1
+
+        return TXAntenna(im_patt, im_pos, pwr=self.pwr)
+
+
+
+class RXAntenna(ldarray):
+    """
+    Antenna or array of antennas with far-field pattern defined in az/el coordinate frame.
+    """
+
+    def __new__(cls, pattern: ldarray, pos: Union[tuple, ldarray]):
+
+        # Todo: convert to azel/rectangular
+        # antennas.pattern_spherical2rectangular
+
+        pattern = antennas.translate(pattern, pos)
+
+        if not isinstance(pos, ldarray):
+            pattern = pattern.expand(ele=0)
+
+        obj = super().__new__(cls, pattern)
+
+        return obj
+
+    def __init__(self, pos: Union[tuple, ldarray]):
+
+        # cast position as ldarray if not already
+        if not isinstance(pos, ldarray):
+            pos = ldarray(pos, coords=dict(axis=("x", "y", "z")))
+
+        ele_keys = [k for k in pos.coords if k not in ("axis")]
+        self.pos = pos.transpose((..., "axis"))
+
+        if len(ele_keys) > 1:
+            raise ValueError("RX elements must be flattened into a single dimension.")
+
+        self.ele_key = ele_keys[0] if len(ele_keys) else "ele"
+
+        self.n_rx = len(self.rx_ant.coords[self.ele_key])
+
+    def receive_from_scatterer(
+        self, 
+        obj: Scatterer,
+        frequency: float
+    ):
+        """
+        Compute received field at the terminals of an RX antenna, from a scattering object.
+        Parameters
+        ----------
+        obj: Scatterer
+            scattering pyvista object with n_cells, cell sizes must be sufficiently small 
+            (around 1/10th of wavelength) for good results.
+        Returns
+        -------
+        e_field: ldarray
+            e-field values. labeled numpy array with dimensions (polarization, frequency). Values are normalized so
+            that taking the square will give the power at the RX antenna terminal.
+        r: ldarray
+            propagation distance in meters from center of scatterer to rx antenna
+            
+        """
+
+        lam0 = const.c0 / frequency
+        beta = 2 * np.pi / lam0
+
+        # vector from center of scatterer to rx antennas
+        obj_rx_p = self.pos - obj.pos
+        # distance from scatterer to antenna
+        obj_rx_r = np.linalg.norm(obj_rx_p, axis=-1)
+        # normalized uvw position of rx antenna from the local coordinate frame of scatterer
+        obj_rx_v = obj_rx_p / obj_rx_r
+
+        # theta and phi angle back to the rx antenna from scatterer
+        phi_rx, theta_rx = antennas.phitheta_uvw(*(obj_rx_v.T), flat=True)
+        # evaluate far-field pattern of scatterer at the directions of the RX antennas
+        rE_at_rx = obj.get_scattering_rE(theta_rx, phi_rx, frequency, flat=True)
+        # convert to rectangular polarization
+        rE_at_rx = antennas.pattern_spherical2rectangular(rE_at_rx)
+        rE_at_rx = rE_at_rx.rename(phitheta=self.ele_key)
+
+        # propagate rE to get e-field at source
+        e_inc_rx = rE_at_rx * np.exp(-1j * beta * obj_rx_r) / obj_rx_r
+
+        # gain of rx pattern at incident direction from scatterer
+        # convert pattern coordinates to uvw
+        ptn_keys = self.coords.keys()
+
+        if "phi" in ptn_keys and "theta" in ptn_keys:
+            phi, theta = antennas.phitheta_uvw(*(-obj_rx_v.T), flat=True)
+            interp_coords = dict(phi=phi, theta=theta)
+        elif "az" in ptn_keys and "el" in ptn_keys:
+            az, el = antennas.azel_uvw(*(-obj_rx_v.T), flat=True)
+            interp_coords = dict(az=az, el=el)
+        elif "u" in ptn_keys and "v" in ptn_keys:
+            interp_coords = dict(u=obj_rx_v.axis("x"), v=obj_rx_v.axis("y"))
+        else:
+            raise NotImplementedError("Coordinate frame not supported")
+
+        # add coordinates that map to each element
+        for k in self.ele_keys:
+            interp_coords[k] = self.pos.coords[k]
+        
+        rx_patt_incident = self.sel(frequency=frequency).interpolate(**interp_coords, flat=True)
+
+        # rename the flattened interp coord back to the name matching the rE_at_rx array
+        interp_key = list(rx_patt_incident.coords.keys())[-1]
+        rx_patt_incident = rx_patt_incident.rename(**{interp_key: self.ele_key})
+
+        # effective voltage area of rx antenna
+        # e_eff = G (lam^2 / 4pi)
+        eff_area_rx = np.abs(rx_patt_incident) * np.sqrt(lam0**2 / (4 * np.pi))
+
+        # received field at antenna terminals.
+        # e_inc_rx is a peak phasor (same convention as the 2 * eta0 used for the tx field), so the incident
+        # power density is |E|^2 / (2 eta0). Divide by sqrt(2 eta0) so the squared result is the received power.
+        e_rx_terminal = eff_area_rx * e_inc_rx / np.sqrt(2 * const.eta0)
+
+        return e_rx_terminal.squeeze()
+    
+
+class Scatterer(pv.PolyData):
+
+    def __new__(
+        cls, 
+        obj: pv.PolyData, 
+        pos: tuple = None,
+        rot: Rotation = None,
+        velocity: tuple = None,
+        small: bool = False, 
+        spherical: bool = False, 
+        max_edge_len: float = None
+    ):
+        """
+        Scattering object. 
+
+        Parameters
+        ----------
+
+        """
+
+        if not isinstance(obj, pv.PolyData):
+            raise ValueError("Scatterer must be PolyData object.")
+
+        if obj.n_points == 0 or obj.n_cells == 0:
+            raise ValueError("Scatterer must have at least one face.")
+
+        obj = obj.triangulate().clean()
+
+        if max_edge_len:
+            obj = obj.subdivide_adaptive(max_edge_len=max_edge_len,  max_n_passes=10)
+
+        # rotate around object origin
+        obj.points = np.einsum("ij,...j->...i", rot.as_matrix(), obj.points)
+        # move to position
+        obj.points += pos
+
+        if obj.n_open_edges != 0:
+            obj = obj.fill_holes(hole_size=1.0)
+
+        obj = obj.compute_normals(
+            consistent_normals=True,
+            auto_orient_normals=True,
+            inplace=False
+        )
+
+        if obj.n_open_edges != 0 or not obj.is_manifold:
+            raise ValueError("Invalid surface mesh, must be closed surface.")
+
+        return super().__new__(cls, obj)
+
+    def __init__(self, small: bool = False, spherical: bool = False, velocity: tuple = None, **kwargs):
+
+        super().__init__(**kwargs)
+
+        self.small = small
+        self.spherical = spherical
+
+        # magnetic and electric surface current density on each face
+        self.Ms = np.zeros((self.n_cells, 3), order="C", dtype=np.complex64)
+        self.Js = np.zeros((self.n_cells, 3), order="C", dtype=np.complex64)
+
+        self.frequency = None
+
+        if velocity is None:
+            self.velocity = np.array((0, 0, 0))
+        else:
+            self.velocity = np.array(velocity)
+
+    def reset_currents(self):
+        # magnetic and electric surface current density on each face
+        self.Ms[:] = 0
+        self.Js[:] = 0
+        self.frequency = None
+
+    def illuminate(
+        self, src: Union[TXAntenna, Scatterer], frequency: float
+    ):
+        """
+        Illuminate the faces on an object from a source antenna and compute the resulting surface currents.
+        
+        Parameters
+        ----------
+
+        Returns
+        -------
+        Js: np.ndarray
+            n_cells x 3 array of the electric surface current densities on each face.
+        Ms: np.ndarray
+            n_cells x 3 array of the magnetic surface current densities on each face.
+        r: float
+            propagation distance from source to object (including reflection if image is True), in meters
+        
+        """
+        eta0 = const.eta0
+        lam0 = const.c0 / frequency
+        beta = 2 * np.pi / lam0
+
+        pos = np.average(self.cell_centers().points, axis=0)
+
+        # reset surface currents if this is a new frequency
+        if frequency != self.frequency:
+            self.reset_currents()
+            
+        # center of each scatterer face, shape (n_cells, 3)
+        obj_centers = self.cell_centers().points
+        # unit normal of each scatterer face, pointing out of the surface, shape (n_cells, 3)
+        obj_face_normals = self.cell_normals
+        # vector from source location to scatterer
+        obj_src_p = obj_centers - src.pos
+        # distance r from source to center of each face
+        obj_src_r = np.linalg.norm(obj_src_p, axis=-1)
+        # normalized vectors from source to each face (direction only)
+        poynting_v = (obj_src_p) / obj_src_r[..., None]
+
+        # maximum distance of any face from midpoint normalized by the wavelength
+        obj_max_r = np.max(np.linalg.norm(obj_centers - self.pos, axis=1)) / lam0
+
+        if self.small:
+            # azimuth angle of each face center from the z axis (antenna boresight), positive towards +x, in degrees
+            obj_az = np.rad2deg(np.arctan2(self.pos[0], self.pos[2]))
+            # elevation angle of each face center above the xz plane, positive towards +y, in degrees.
+            obj_el = np.rad2deg(np.arctan2(self.pos[1], self.pos[2]))
+
+        else:
+            # azimuth angle of each face center from the z axis (antenna boresight), positive towards +x, in degrees
+            obj_az = np.rad2deg(np.arctan2(obj_src_p[:, 0], obj_src_p[:, 2]))
+            # elevation angle of each face center above the xz plane, positive towards +y, in degrees.
+            obj_el = np.rad2deg(np.arctan2(obj_src_p[:, 1], obj_src_p[:, 2]))
+
+        # evaluate tx pattern at scatterer faces, remove frequency axis. Flattened list of gain values at each objec
+        # face
+        if isinstance(src, TXAntenna):
+            gain_at_faces = src.sel(frequency=frequency).interpolate(az=obj_az, el=obj_el, flat=True)
+            e_inc = gain_at_faces * np.sqrt(src.pwr * (2 * eta0 / (4 * np.pi * obj_src_r**2))) * np.exp(-1j * beta * obj_src_r)
+        # if source is scatterer
+        else:
+            phi, theta = antennas.azel_phitheta(az=obj_az, el=obj_el, flat=True)
+            re_inc = src.get_scattering_rE(theta=theta, phi=phi)
+            # TODO: check this is correct
+            e_inc = re_inc * (np.exp(-1j * beta * obj_src_r) / (obj_src_r**2))
+
+        # result shape is polarization, azel. Cast as numpy array to avoid overhead
+
+        # scale the incident e-field by the effective area of the face that is facing towards the source.
+        # cell is facing the source if the dot product between the face normal and poynting vector
+        eff_area = np.einsum("ij,ij->i", obj_face_normals, poynting_v)
+
+        if self.spherical:
+            # allow surface currents to wrap around to the non-illuminated side. Coefficients are fit to the Mie series
+            # backscatter of a PEC sphere (ka = 0.1 to 60).
+            ka = 2 * np.pi * obj_max_r
+            # angle past the shadow boundary, 0 at the shadow boundary and pi/2 at the back of the object
+            psi = np.arcsin(np.clip(eff_area, 0, 1))
+            # low frequency (Rayleigh / first resonance) wrap around, uses the straight through incident phase
+            wrap_lf = (1 + 2.046 * ka**0.843) * np.exp(-(ka / 1.268)**4.073)
+            # creeping wave launched from the opposite shadow boundary, travels an arc of a(pi - psi) to reach the face.
+            # The straight through incident phase (ka sin(psi)) is removed and replaced with the arc length phase.
+            creep_amp = (
+                (1 - np.exp(-(ka / 1.717)**8.316)) * 0.540 * ka**-2.206 * np.exp((0.846 - 2.008j) * ka**(1 / 3) + 3.864j)
+            )
+            creep = creep_amp * np.exp(-1j * ka * (np.pi - psi)) * np.exp(1j * ka * np.sin(psi))
+            eff_area = np.where(eff_area > 0, (wrap_lf + creep) * eff_area, -eff_area)
+        else:
+            # allow currents on the non-illuminated side for very small objects, approximates Rayleigh scattering.
+            eff_area = np.abs(np.where(eff_area > 0, np.exp(-1.6 * obj_max_r) * eff_area, eff_area))
+
+        # the gain is related to the e-field strength by
+        # G = (4pi / 2 eta0) (|rE|^2 / Pin)
+        # E = sqrt(Pin G (2 eta0 / 4pi r^2))
+        # the tx_patt is already complex voltage gain (sqrt(G))
+        # E = g * sqrt(Pin (2 eta0 / 4pi r^2))
+        
+        e_inc = e_inc * eff_area
+        # transpose to faces, polarization
+        e_inc = e_inc.T
+
+        # cross product with propagation direction vector to get incident h field, H = k^ x E / eta0
+        h_inc = np.cross(poynting_v, e_inc) / eta0
+
+        # physical optics electric surface current on the PEC scatterer, Js = n^ x H_inc on lit faces.
+        js_at_faces = np.cross(obj_face_normals, h_inc)
+        ms_at_faces = np.cross(obj_face_normals, e_inc)
+
+        self.Js += js_at_faces
+        self.Ms += ms_at_faces
+        self.frequency = frequency
+
+
+    def get_scattering_rE(
+        self,
+        theta: np.ndarray, 
+        phi: np.ndarray, 
+        n_threads: int = 8,
+        flat: bool = False
+    ) -> ldarray:
+        """
+        Compute far-field scattering pattern for the surface currents on an object.
+
+        E-field values are returned for thetapol and phipol, with the  e^(-jBr) / r term omitted. To compute the true 
+        field values at a distance r, multiply the result by e^(-jBr) / r. 
+
+        Parameters
+        ----------
+        theta : np.ndarray | float
+            spatial theta values in degrees. These are pair-wise points with phi and must have the same length.
+        phi : np.ndarray | float
+            spatial phi values in degrees. These are pair-wise points with phi and must have the same length.
+
+        Returns
+        -------
+        ldarray
+            rE field values. labeled numpy array with dimensions (polarization, frequency, phitheta)
+        """
+
+        if self.frequency is None:
+            raise ValueError("Did not find surface current data.")
+
+        frequency = np.atleast_1d(self.frequency)
+
+        theta = np.unique(theta)
+        phi = np.unique(phi)
+
+        # form into meshgrid, then flatten
+        if flat:
+            theta_f, phi_f = theta.flatten(), phi.flatten()
+        else:
+            th_m, phi_m = np.meshgrid(theta, phi, indexing="ij")
+            theta_f = th_m.flatten()
+            phi_f = phi_m.flatten()
+
+        if len(theta_f) != len(phi_f):
+            raise ValueError("theta and phi vector must be equal length when flat=True.")
+
+        cell_pos = np.array(self.cell_centers().points.T, order="C", dtype=np.float32)
+        # compute pattern centered with the scatterer at the origin of the scatterer
+        cell_pos -= np.average(cell_pos, axis=-1)[..., None]
+
+        # area of each face
+        sized = self.compute_cell_sizes(length=False, area=True, volume=False)
+        cell_ds = np.array(sized.cell_data["Area"], order="C", dtype=np.float32)
+
+        # max grid length for temporary working grid
+        n_cells = self.n_cells
+
+        ff_data = dict(
+            beta = np.array(2 * np.pi * frequency / const.c0, dtype=np.float32, order="C"),
+            theta = np.array(np.deg2rad(theta_f), dtype=np.float32, order="C"),
+            phi = np.array(np.deg2rad(phi_f), dtype=np.float32, order="C"),
+            data = np.zeros((2, 1, len(theta_f)), dtype=np.complex64, order="C"),
+            working_grid_cmplx = np.zeros((n_threads, n_cells), dtype=np.complex64, order="C"),
+            working_grid_float = np.zeros((n_threads, n_cells), dtype=np.float32, order="C")
+        )
+
+        # transpose surface currents so shape is 3 x n_cells
+        J_xyz = np.array(self.Js.T, order="C", dtype=np.complex64)
+        M_xyz = np.array(self.Ms.T, order="C", dtype=np.complex64)
+
+        core.core_func.nf2ff_flat(J_xyz, M_xyz, cell_pos, cell_ds, ff_data, n_threads)
+
+        # reshape into theta and phi, cast as labeled array
+        return ldarray(
+            np.reshape(ff_data["data"], (2, 1, len(theta), len(phi))),
+            coords=dict(polarization=["thetapol", "phipol"], frequency=frequency, theta=theta, phi=phi),
+            attrs=dict(theta=theta, phi=phi)
+        )
+
+
+class Scene():
+
+    def __init__(self, rx_antenna: RXAntenna, tx_antenna: List[TXAntenna], frequency: float):
+
+        self.rx_ant = rx_antenna
+        self.tx_ant = [tx_antenna] if isinstance(tx_antenna, TXAntenna) else tx_antenna
+        self.frequency = frequency
+
+    def generate_channel_model(self, objects: List[Scatterer], time_step: float = 0, n_snapshots: int = 1):
+
+        objects = dcopy(objects)
+
+        shape = (n_snapshots, self.rx_ant.n_rx, len(self.tx_ant), len(objects))
+
+        tap_td = np.zeros(shape)
+        tap_gain = np.zeros(shape, dtype=np.complex64)
+
+        print(f"Simulating Channel Model...")
+
+        for i, t in enumerate(n_snapshots):
+
+            for obj in objects:
+                # increment obj position by the velocity vector
+                obj.points += (obj.velocity * time_step)
+                obj.reset_currents()
+
+            for j, src in self.tx_ant:
+
+                for k, obj in enumerate(objects):
+
+                    obj.illuminate(src, self.frequency)
+
+                    # propagate the scattered fields back to the RX antennas
+                    e_at_rx = self.rx_ant.receive_from_scatterer(obj, self.frequency)
+
+                    tx_obj_r = np.linalg.norm(obj.pos - src.pos)
+                    rx_obj_r = np.linalg.norm(obj.pos - self.rx_ant.pos, axis=-1)
+
+                    tap_td[i, :, j, k] = utils.complex_gain_to_td(self.frequency, tx_obj_r + rx_obj_r, e_at_rx) 
+                    tap_gain[i, :, j * 2: (j * 2) + 2] = e_at_rx
+
+        return tap_td, tap_gain
+
+
+    def rcs(
+        self,
+        obj: pv.PolyData,
+        frequency: float
+    ):
+        """
+        Compute RCS of scatterer illuminated by the TX antenna in the scene.
+
+        Parameters
+        ----------
+        obj: pv.PolyData
+            pyvista object with n_cells, cell sizes must be sufficiently small (around 1/10th of wavelength) for good 
+            results.
+        src_pos: tuple
+            3-tuple of xyz position of source antenna, in meters
+        src_pwr: float
+            input power to tx antenna, in watts.
+        e_rx: np.ndarray
+            e-field at RX antenna, in rectangular polarization.
+        frequency: float, list
+            frequency values to compute surface currents for, in Hz. 
+        tx_patt: ldarray
+            labeled array in rectangular polarization basis of the tx antenna. Coordinate frame must be az/el.
+        rx_patt: ldarray
+            labeled array in rectangular polarization basis of the rx antenna. Coordinate frame must be az/el.
+
+        Returns
+        -------
+        rcs: ldarray
+            RCS values in rectangular polarization basis
+        """
+        lam0 = const.c0 / frequency
+
+        # obj positions as if the tx antenna was at the origin
+        obj_mid_p = np.average(obj.points, axis=0) - self.tx_ant.pos
+
+        # received power at rx antennas
+        e_rx = self.rx_ant.receive_from_scatterer(obj, frequency)
+
+        # solve radar equation for radar cross section
+        #  {P_{r}={{P_{t}G_{t}} \over {4\pi r^{2}}}\sigma {{1} \over {4\pi r^{2}}}A_{\mathrm {eff} }}
+        # power received
+        pwr_rx = np.abs(e_rx)**2
+
+        # azimuth and elevation angle object is at from antenna position
+        tx_obj_r = np.linalg.norm(obj_mid_p)
+        tx_obj_v = obj_mid_p / tx_obj_r
+        tx_az, tx_el = antennas.azel_uvw(*tx_obj_v, flat=True)
+        # tx antenna gain pointing towards object
+        tx_gain_v = self.tx_ant.sel(frequency=frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
+
+        # gain of rx pattern at incident direction from scatterer
+        rx_gain_v = self.rx_ant.sel(frequency=frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
+
+        # radar range equation for each polarization
+        eff_area_rx = np.abs(rx_gain_v) * np.sqrt(lam0**2 / (4 * np.pi))
+        sig_rcs = (pwr_rx / (self.tx_ant.pwr * np.abs(tx_gain_v)**2 * eff_area_rx**2)) * ((4 * np.pi * tx_obj_r**2)**2) 
+
+        return sig_rcs

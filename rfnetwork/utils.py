@@ -199,6 +199,22 @@ def fractional_delay(xn: np.ndarray, delay: float, fs: int, n_tap: int = 61, axi
     # apply fractional fir filter
     return signal.fftconvolve(yn, h, mode="same", axes=axis)
 
+def complex_gain_to_td(frequency, r, gain):
+    """
+    Get time delay from a complex gain value and propagation distance R.
+    """
+    delay_r = r / const.c0
+
+    lam_a = const.c0 / frequency
+    phs_excess = (gain / np.abs(gain)) / np.exp(-1j * (2* np.pi / lam_a) * r)
+    phs_excess = np.nan_to_num(phs_excess)
+    # find the excess delay from the phase delay, due to object scattering behavior.
+    # delay_excess = -np.angle(phs_excess) / (2 * np.pi * frequency)
+    delay_excess = -np.angle(phs_excess) / (2 * np.pi * frequency)
+    # total delay including phase 
+    return delay_r + delay_excess
+
+
 def n_ports_from_snp(path: str) -> int:
     """
     Get the number of ports from a .snp file extension.
