@@ -1,10 +1,11 @@
+from __future__ import annotations
+
 from np_struct import ldarray
 import numpy as np
 import pyvista as pv
 from copy import deepcopy as dcopy
 from scipy.spatial.transform import Rotation
 
-from __future__ import annotations
 from typing import Union, List
 
 from rfnetwork import const, core, antennas, utils
@@ -18,14 +19,12 @@ class TXAntenna(ldarray):
 
         # Todo: convert to azel/rectangular
         # antennas.pattern_spherical2rectangular
-        
-        pattern = antennas.translate(pattern, pos)
 
         obj = super().__new__(cls, pattern)
 
         return obj
 
-    def __init__(self, pos: tuple, pwr: float = 1, **kwargs):
+    def __init__(self, pattern: ldarray, pos: tuple, pwr: float = 1, **kwargs):
         self.pos = np.array(pos)
         self.pwr = pwr
 
@@ -59,8 +58,6 @@ class RXAntenna(ldarray):
         # Todo: convert to azel/rectangular
         # antennas.pattern_spherical2rectangular
 
-        pattern = antennas.translate(pattern, pos)
-
         if not isinstance(pos, ldarray):
             pattern = pattern.expand(ele=0)
 
@@ -68,7 +65,7 @@ class RXAntenna(ldarray):
 
         return obj
 
-    def __init__(self, pos: Union[tuple, ldarray]):
+    def __init__(self, pattern: ldarray, pos: Union[tuple, ldarray]):
 
         # cast position as ldarray if not already
         if not isinstance(pos, ldarray):
@@ -82,7 +79,7 @@ class RXAntenna(ldarray):
 
         self.ele_key = ele_keys[0] if len(ele_keys) else "ele"
 
-        self.n_rx = len(self.rx_ant.coords[self.ele_key])
+        self.n_rx = len(self.coords[self.ele_key])
 
     def receive_from_scatterer(
         self, 
@@ -119,7 +116,7 @@ class RXAntenna(ldarray):
         # theta and phi angle back to the rx antenna from scatterer
         phi_rx, theta_rx = antennas.phitheta_uvw(*(obj_rx_v.T), flat=True)
         # evaluate far-field pattern of scatterer at the directions of the RX antennas
-        rE_at_rx = obj.get_scattering_rE(theta_rx, phi_rx, frequency, flat=True)
+        rE_at_rx = obj.get_scattering_rE(theta_rx, phi_rx, flat=True)
         # convert to rectangular polarization
         rE_at_rx = antennas.pattern_spherical2rectangular(rE_at_rx)
         rE_at_rx = rE_at_rx.rename(phitheta=self.ele_key)
@@ -143,8 +140,7 @@ class RXAntenna(ldarray):
             raise NotImplementedError("Coordinate frame not supported")
 
         # add coordinates that map to each element
-        for k in self.ele_keys:
-            interp_coords[k] = self.pos.coords[k]
+        interp_coords[self.ele_key] = self.coords[self.ele_key]
         
         rx_patt_incident = self.sel(frequency=frequency).interpolate(**interp_coords, flat=True)
 
@@ -174,7 +170,8 @@ class Scatterer(pv.PolyData):
         velocity: tuple = None,
         small: bool = False, 
         spherical: bool = False, 
-        max_edge_len: float = None
+        max_edge_len: float = None,
+        **kwargs
     ):
         """
         Scattering object. 
@@ -196,28 +193,71 @@ class Scatterer(pv.PolyData):
             obj = obj.subdivide_adaptive(max_edge_len=max_edge_len,  max_n_passes=10)
 
         # rotate around object origin
-        obj.points = np.einsum("ij,...j->...i", rot.as_matrix(), obj.points)
-        # move to position
-        obj.points += pos
+        if rot is not None:
+            obj.points = np.einsum("ij,...j->...i", rot.as_matrix(), obj.points)
+
+        if pos is not None:
+            # move to position
+            obj.points += pos
 
         if obj.n_open_edges != 0:
             obj = obj.fill_holes(hole_size=1.0)
 
-        obj = obj.compute_normals(
+        # obj = obj.compute_normals(
+        #     consistent_normals=True,
+        #     auto_orient_normals=True,
+        #     inplace=False
+        # )
+
+        if obj.n_open_edges != 0 or not obj.is_manifold:
+            raise ValueError("Invalid surface mesh, must be closed surface.")
+
+        return super().__new__(cls, obj, **kwargs)
+
+    def __init__(
+        self, 
+        obj: pv.PolyData, 
+        small: bool = False, 
+        spherical: bool = False, 
+        pos: tuple = None,
+        rot: Rotation = None,
+        velocity: tuple = None, 
+        max_edge_len: float = None,
+        **kwargs
+    ):
+
+        super().__init__(obj, **kwargs)
+
+        result = self.triangulate().clean()
+
+        if max_edge_len:
+            result = result.subdivide_adaptive(max_edge_len=max_edge_len,  max_n_passes=10)
+
+        # pv.PolyData.__new__ doesn't use the obj argument to initialize the mesh. 
+        # PyVista's PolyData constructor logic lives in __init__, not __new__.
+
+        # rotate around object origin
+        if rot is not None:
+            result.points = np.einsum("ij,...j->...i", rot.as_matrix(), obj.points)
+
+        if pos is not None:
+            # move to position
+            result.points += pos
+
+        if obj.n_open_edges != 0:
+            result = result.fill_holes(hole_size=1.0)
+
+        result = result.compute_normals(
             consistent_normals=True,
             auto_orient_normals=True,
             inplace=False
         )
 
-        if obj.n_open_edges != 0 or not obj.is_manifold:
+        if result.n_open_edges != 0 or not result.is_manifold:
             raise ValueError("Invalid surface mesh, must be closed surface.")
 
-        return super().__new__(cls, obj)
-
-    def __init__(self, small: bool = False, spherical: bool = False, velocity: tuple = None, **kwargs):
-
-        super().__init__(**kwargs)
-
+        self.copy_from(result)
+        
         self.small = small
         self.spherical = spherical
 
@@ -231,6 +271,10 @@ class Scatterer(pv.PolyData):
             self.velocity = np.array((0, 0, 0))
         else:
             self.velocity = np.array(velocity)
+
+    @property
+    def pos(self):
+        return np.average(self.cell_centers().points, axis=0)
 
     def reset_currents(self):
         # magnetic and electric surface current density on each face
@@ -279,13 +323,13 @@ class Scatterer(pv.PolyData):
         poynting_v = (obj_src_p) / obj_src_r[..., None]
 
         # maximum distance of any face from midpoint normalized by the wavelength
-        obj_max_r = np.max(np.linalg.norm(obj_centers - self.pos, axis=1)) / lam0
+        obj_max_r = np.max(np.linalg.norm(obj_centers - pos, axis=1)) / lam0
 
         if self.small:
             # azimuth angle of each face center from the z axis (antenna boresight), positive towards +x, in degrees
-            obj_az = np.rad2deg(np.arctan2(self.pos[0], self.pos[2]))
+            obj_az = np.rad2deg(np.arctan2(pos[0], pos[2]))
             # elevation angle of each face center above the xz plane, positive towards +y, in degrees.
-            obj_el = np.rad2deg(np.arctan2(self.pos[1], self.pos[2]))
+            obj_el = np.rad2deg(np.arctan2(pos[1], pos[2]))
 
         else:
             # azimuth angle of each face center from the z axis (antenna boresight), positive towards +x, in degrees
@@ -406,7 +450,7 @@ class Scatterer(pv.PolyData):
         cell_ds = np.array(sized.cell_data["Area"], order="C", dtype=np.float32)
 
         # max grid length for temporary working grid
-        n_cells = self.n_cells
+        n_cells = int(self.n_cells)
 
         ff_data = dict(
             beta = np.array(2 * np.pi * frequency / const.c0, dtype=np.float32, order="C"),
@@ -424,12 +468,17 @@ class Scatterer(pv.PolyData):
         core.core_func.nf2ff_flat(J_xyz, M_xyz, cell_pos, cell_ds, ff_data, n_threads)
 
         # reshape into theta and phi, cast as labeled array
-        return ldarray(
-            np.reshape(ff_data["data"], (2, 1, len(theta), len(phi))),
-            coords=dict(polarization=["thetapol", "phipol"], frequency=frequency, theta=theta, phi=phi),
-            attrs=dict(theta=theta, phi=phi)
-        )
-
+        if flat:
+            return ldarray(
+                np.reshape(ff_data["data"], (2, 1, len(theta_f))),
+                coords=dict(polarization=["thetapol", "phipol"], frequency=frequency, phitheta=range(len(theta_f))),
+                attrs=dict(theta=theta_f, phi=phi_f)
+            )
+        else:
+            return ldarray(
+                np.reshape(ff_data["data"], (2, 1, len(theta), len(phi))),
+                coords=dict(polarization=["thetapol", "phipol"], frequency=frequency, theta=theta, phi=phi),
+            )
 
 class Scene():
 
@@ -455,12 +504,12 @@ class Scene():
             for obj in objects:
                 # increment obj position by the velocity vector
                 obj.points += (obj.velocity * time_step)
-                obj.reset_currents()
 
             for j, src in self.tx_ant:
 
                 for k, obj in enumerate(objects):
 
+                    obj.reset_currents()
                     obj.illuminate(src, self.frequency)
 
                     # propagate the scattered fields back to the RX antennas
@@ -478,7 +527,6 @@ class Scene():
     def rcs(
         self,
         obj: pv.PolyData,
-        frequency: float
     ):
         """
         Compute RCS of scatterer illuminated by the TX antenna in the scene.
@@ -506,13 +554,22 @@ class Scene():
         rcs: ldarray
             RCS values in rectangular polarization basis
         """
-        lam0 = const.c0 / frequency
+        lam0 = const.c0 / self.frequency
+
+        # use first antenna for the gain value in the direction of the scatterer. If there is a second
+        # antenna, assumes it is an image.
+        tx_ant = self.tx_ant[0]
 
         # obj positions as if the tx antenna was at the origin
-        obj_mid_p = np.average(obj.points, axis=0) - self.tx_ant.pos
+        obj_mid_p = np.average(obj.points, axis=0) - tx_ant.pos
+
+        # impose surface currents on scatterer from sources
+        obj.reset_currents()
+        for src in self.tx_ant:
+            obj.illuminate(src, self.frequency)
 
         # received power at rx antennas
-        e_rx = self.rx_ant.receive_from_scatterer(obj, frequency)
+        e_rx = self.rx_ant.receive_from_scatterer(obj, self.frequency)
 
         # solve radar equation for radar cross section
         #  {P_{r}={{P_{t}G_{t}} \over {4\pi r^{2}}}\sigma {{1} \over {4\pi r^{2}}}A_{\mathrm {eff} }}
@@ -524,13 +581,13 @@ class Scene():
         tx_obj_v = obj_mid_p / tx_obj_r
         tx_az, tx_el = antennas.azel_uvw(*tx_obj_v, flat=True)
         # tx antenna gain pointing towards object
-        tx_gain_v = self.tx_ant.sel(frequency=frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
+        tx_gain_v = tx_ant.sel(frequency=self.frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
 
         # gain of rx pattern at incident direction from scatterer
-        rx_gain_v = self.rx_ant.sel(frequency=frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
+        rx_gain_v = self.rx_ant.sel(frequency=self.frequency).interpolate(az=tx_az, el=tx_el, flat=True).squeeze()
 
         # radar range equation for each polarization
         eff_area_rx = np.abs(rx_gain_v) * np.sqrt(lam0**2 / (4 * np.pi))
-        sig_rcs = (pwr_rx / (self.tx_ant.pwr * np.abs(tx_gain_v)**2 * eff_area_rx**2)) * ((4 * np.pi * tx_obj_r**2)**2) 
+        sig_rcs = (pwr_rx / (tx_ant.pwr * np.abs(tx_gain_v)**2 * eff_area_rx**2)) * ((4 * np.pi * tx_obj_r**2)**2) 
 
         return sig_rcs

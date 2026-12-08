@@ -28,24 +28,31 @@ pv.set_jupyter_backend("trame")
 # User defined Parameters [meters]
 # ------------------------
 
-frequency = 3e9
-lam0 = rfn.const.c0 / frequency
+
 # radius of sphere in meters
-radius_list = np.array([0.02, 0.08, 0.25])
+radius_list = np.array([0.02, 0.08, 0.2])
 
-# isotropic source antenna at the origin
-# TX beam pattern, y-polarization
-src_patt = ldarray.load(dir_ / "data/vivaldi_antenna_patt.npy")
-tx_pin = 1 # input power in watts
+tx_ant = rfn.pos.TXAntenna(
+    ldarray.load(dir_ / "data/rhcp_patch.npy"), 
+    pos = (0, 0, 0),
+    pwr = 1
+)
 
+
+rx_ant = rfn.pos.RXAntenna(
+    ldarray.load(dir_ / "data/rhcp_patch.npy"), 
+    pos = (0, 0, 0),
+)
+
+frequency = tx_ant.frequency[0]
+lam0 = rfn.const.c0 / frequency
 # xyz location of sphere in meters
 sphere_loc = (0, 0, 2)
-# tx power in watts
-src_pwr = 1
-# position of receiving and tx antenna
-rx_pos = np.array((0, 0, 0))
-src_pos = np.array((0, 0, 0))
-rx_patt = src_patt.copy()
+
+
+scene = rfn.pos.Scene(rx_antenna=rx_ant, tx_antenna=tx_ant, frequency=frequency)
+
+radius = 0.1
 
 # %%
 #  Build Models
@@ -53,54 +60,58 @@ rx_patt = src_patt.copy()
 rcs = [0] * len(radius_list)
 rE = [None] * len(radius_list)
 
+theta = np.arange(-180, 181, 1)
+phi = 0
+
 for i, radius in enumerate(radius_list):
     # set theta/phi resolution of sphere object to around 1/5 of a wavelength
-    res = np.clip(int(2 * np.pi * radius / lam0 * 5), 60, 500)
-    obj = pv.Sphere(radius=radius, theta_resolution=res, phi_resolution=res)
+    # res = np.clip(int(2 * np.pi * radius / lam0 * 5), 60, 500)
+    obj = pv.Sphere(radius=radius)
 
-    # move to desired location
-    obj.points += sphere_loc
+    obj = rfn.pos.Scatterer(
+        pv.Sphere(radius=radius),
+        spherical=True,
+        small = False,
+        max_edge_len=lam0 / 10,
+        pos = sphere_loc
+    )
 
-    # compute surface currents on sphere from transmitter
-    Js, Ms, _ = antennas.illuminate_object(obj, src_pos, src_patt, src_pwr, frequency, spherical=True)
-    # get scattered fields back at the rx antenna
-    e_rx_terminal, _ = antennas.get_scattering_rxE(obj, Js, Ms, rx_patt, rx_pos, frequency)
-    # compute rcs of sphere in the y-polarization (co-pol)
-    rcs[i] = antennas.monostatic_rcs(
-        obj, src_pos, src_pwr, e_rx_terminal, frequency, src_patt, rx_patt
-    ).sel(polarization="y")
+    rcs[i] = scene.rcs(obj).sel(polarization="y")
 
-    # %%
-    #  Plot Scene
-    # ------------
-    plotter = pv.Plotter()
-    obj.cell_data["Js"] = np.linalg.norm(Js, axis=-1) 
-    obj.cell_data["Ms"] = np.linalg.norm(Ms, axis=-1) 
+    rE[i] = obj.get_scattering_rE(theta=theta, phi=phi)
 
-    # add antenna rendering, scale to roughly 5x3in
-    antenna = pv.read(dir_ / "data/horn_antenna.stl")
-    antenna.points *= (rfn.conv.m_in(5) / np.max(antenna.points[:, 0]))
-    # move to desired location
-    antenna.points += src_pos
 
-    plotter.add_mesh(antenna, color="tan")
-    plotter.add_mesh(obj, cmap="jet", scalars="Ms")
-    plotter.add_axes()
-    plotter.show_bounds(bounds=(-0.5, 0.5, -0.5, 0.5, 0, 2), show_zlabels=False, show_xlabels=False, show_ylabels=False, xtitle=" ", ytitle=" ", ztitle=" ")
-    plotter.add_bounding_box()
+    # # %%
+    # #  Plot Scene
+    # # ------------
+    # plotter = pv.Plotter()
+    # obj.cell_data["Js"] = np.linalg.norm(Js, axis=-1) 
+    # obj.cell_data["Ms"] = np.linalg.norm(Ms, axis=-1) 
 
-    cpos = pv.CameraPosition(position=(-1.9900, 1.0525, -2.1575), focal_point=(-0.1086, -0.0931, 0.7756), viewup=(0, 1, 0))
-    plotter.camera_position = cpos
-    plotter.show()
+    # # add antenna rendering, scale to roughly 5x3in
+    # antenna = pv.read(dir_ / "data/horn_antenna.stl")
+    # antenna.points *= (rfn.conv.m_in(5) / np.max(antenna.points[:, 0]))
+    # # move to desired location
+    # antenna.points += src_pos
 
-    # get scattering pattern
-    theta = np.arange(-180, 182, 2)
-    phi = np.zeros_like(theta)
+    # plotter.add_mesh(antenna, color="tan")
+    # plotter.add_mesh(obj, cmap="jet", scalars="Ms")
+    # plotter.add_axes()
+    # plotter.show_bounds(bounds=(-0.5, 0.5, -0.5, 0.5, 0, 2), show_zlabels=False, show_xlabels=False, show_ylabels=False, xtitle=" ", ytitle=" ", ztitle=" ")
+    # plotter.add_bounding_box()
 
-    rE_local = rfn.antennas.get_scattering_rE(obj, Js, Ms, theta, phi, frequency)
-    rE_local = rE_local.rename(phitheta="theta")
-    rE_local.coords["theta"] = theta
-    rE[i] = rE_local
+    # cpos = pv.CameraPosition(position=(-1.9900, 1.0525, -2.1575), focal_point=(-0.1086, -0.0931, 0.7756), viewup=(0, 1, 0))
+    # plotter.camera_position = cpos
+    # plotter.show()
+
+    # # get scattering pattern
+    # theta = np.arange(-180, 182, 2)
+    # phi = np.zeros_like(theta)
+
+    # rE_local = rfn.antennas.get_scattering_rE(obj, Js, Ms, theta, phi, frequency)
+    # rE_local = rE_local.rename(phitheta="theta")
+    # rE_local.coords["theta"] = theta
+    # rE[i] = rE_local
 
 # %%
 # Plot Scattering Pattern

@@ -223,6 +223,12 @@ fig1, ax = plt.subplots(subplot_kw=dict(projection="polar"))
 theta_cut_cp.plot("theta", xfmt=np.deg2rad, yfmt="db20")
 mplm.line_marker(x=0)
 
+# export pattern
+full_pattern = s.get_farfield_gain(theta=np.arange(0, 92, 2), phi=np.arange(-180, 182, 2))
+full_pattern = rfn.antennas.pattern_spherical2rectangular(full_pattern)
+full_pattern = rfn.antennas.pattern_phitheta2azel(full_pattern, az=np.arange(-90, 92, 2), el=np.arange(-90, 92, 2))
+
+full_pattern.save("data/rhcp_patch.npy")
 # %%
 # Plot S11
 # --------
