@@ -2,6 +2,7 @@ from np_struct import ldarray
 import numpy as np
 import pyvista as pv
 from copy import deepcopy as dcopy
+from typing import Callable
 
 from rfnetwork import const, core
 
@@ -17,12 +18,6 @@ def translate(pattern: ldarray, position: np.ndarray, flat: bool = False) -> lda
     positions : ldarray
         Element positions in meters. Positions can have more than one dimension if provided as a ldarray,
         "axis" dimension must be present with labels "x", "y" and "z".
-
-    Returns
-    -------
-    pattern
-        Labeled array of the pattern data translated to the new location.
-        
     """
 
     # convert pattern coordinates to uvw
@@ -87,7 +82,6 @@ def uvw_phitheta(phi: np.ndarray, theta: np.ndarray, deg: bool = True, flat: boo
     Returns
     -------
     u, v, w : np.ndarray
-        Tuple of three values, each is a 2D meshgrid of u, v, w values at each phi, theta angle. 
     """
 
     phi, theta = np.atleast_1d(phi), np.atleast_1d(theta)
@@ -130,7 +124,6 @@ def phitheta_uvw(u: np.ndarray, v: np.ndarray, w: np.ndarray, deg: bool = True, 
     Returns
     -------
     phi, theta : np.ndarray
-        Tuple of 2 values, each is a 2D meshgrid of phi, theta angles at each u, v coordinate
     """
 
     u, v, w = np.atleast_1d(u), np.atleast_1d(v), np.atleast_1d(w)
@@ -171,7 +164,6 @@ def phitheta_uv(u: np.ndarray, v: np.ndarray, deg: bool = True, flat: bool = Fal
     Returns
     -------
     phi, theta : np.ndarray
-        Tuple of 2 values, each is a 2D meshgrid of phi, theta angles at each u, v coordinate
     """
 
     u, v = np.atleast_1d(u), np.atleast_1d(v)
@@ -209,12 +201,8 @@ def uvw_azel(az: np.ndarray, el: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    u : ldarray
-        u coordinate
-    v : ldarray
-        v coordinate
-    w : ldarray
-        w coordinate
+    u, v, w : np.ndarray
+
     """
 
     az, el = np.atleast_1d(az), np.atleast_1d(el)
@@ -245,10 +233,7 @@ def azel_uv(u: np.ndarray, v: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    az : np.ndarray
-        azimuth coordinates
-    el : np.ndarray
-        elevation coordinates
+    az, el : np.ndarray
     """
 
     return azel_uvw(*uvw_uv(u=u, v=v, flat=flat), flat=flat)
@@ -274,10 +259,7 @@ def phitheta_azel(az: np.ndarray, el: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    az : np.ndarray
-        azimuth coordinates
-    el : np.ndarray
-        elevation coordinates
+    phi, theta : np.ndarray
     """
 
     return phitheta_uvw(*uvw_azel(az=az, el=el, flat=flat), flat=flat)
@@ -298,10 +280,7 @@ def azel_uvw(u: np.ndarray, v: np.ndarray, w: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    az : ldarray
-        azimuth coordinate
-    el : ldarray
-        elevation coordinate
+    az, el : np.ndarray
 
     """
 
@@ -338,10 +317,7 @@ def uv_azel(az: np.ndarray, el: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    u : ldarray
-        u coordinate
-    v : ldarray
-        v coordinate
+    u, v : np.ndarray
     """
 
     return uvw_azel(az=az, el=el, flat=flat)[:2]
@@ -359,12 +335,7 @@ def uvw_uv(u: np.ndarray, v: np.ndarray, flat: bool = False):
 
     Returns
     -------
-    u : ldarray
-        u coordinate
-    v : ldarray
-        v coordinate
-    w : ldarray
-        w coordinate
+    u, v, w : np.ndarray
     """
 
     phi, theta = phitheta_uv(u, v, flat=flat)
@@ -376,192 +347,168 @@ def uvw_uv(u: np.ndarray, v: np.ndarray, flat: bool = False):
         coords = dict(u=u, v=v)
         return ldarray(u_new, coords=coords), ldarray(v_new, coords=coords), ldarray(w_new, coords=coords)
 
-def pattern_phitheta2azel(pattern: ldarray, az: np.ndarray, el: np.ndarray):
-    """
-    Convert a far-field pattern from phi, theta coordinates [degrees] to u, v coordinates.
-    """
-    u, v, w = uvw_azel(az, el)
-    phi_i, theta_i = phitheta_uvw(u=u, v=v, w=w)
-    return pattern.interpolate(theta=theta_i, phi=phi_i)
 
-def pattern_uv2azel(pattern: ldarray, az: np.ndarray, el: np.ndarray):
-    """
-    Convert a far-field pattern from phi, theta coordinates [degrees] to u, v coordinates.
-    """
-    u, v, w = uvw_azel(az, el)
-    return pattern.interpolate(u=u, v=v)
-
-def pattern_phitheta2uv(pattern: ldarray, u: np.ndarray, v: np.ndarray):
-    """
-    Convert a far-field pattern from phi, theta coordinates [degrees] to u, v coordinates.
-    """
-    phi_i, theta_i = phitheta_uv(u=u, v=v)
-    return pattern.interpolate(theta=theta_i, phi=phi_i)
-
-
-def pattern_uv2phitheta(pattern: ldarray, phi: np.ndarray, theta: np.ndarray):
-    """
-    Convert a far-field pattern from u, v coordinates to phi, theta coordinates [degrees].
-    """
-    u_i, v_i, _ = uvw_phitheta(phi=phi, theta=theta)
-    return pattern.interpolate(u=u_i, v=v_i)
-
-
-def pattern_spherical2rectangular(pattern: ldarray):
+def rectangular_spherical(phi, theta, deg=True) -> np.ndarray:
     r"""
-    Convert pattern defined with spherical polarization vectors to rectangular polarization.
+    Projection matrix that converts from A_theta, A_phi component vectors (along the columns) to
+    rectangular polarization vectors (Ax, Ay, Az along the rows).
+    """
+    if deg:
+        theta, phi = np.deg2rad(theta), np.deg2rad(phi)
+
+    return np.array(
+        [
+            [np.cos(theta) * np.cos(phi), -np.sin(phi)],
+            [np.cos(theta) * np.sin(phi), np.cos(phi)],
+            [-np.sin(phi), np.zeros_like(phi)],
+        ],
+    )
+
+
+
+def cp_spherical(phi, theta, deg=True):
+    """
+    Projection matrix that converts from A_theta, A_phi component vectors (along the columns) to
+    rectangular polarization vectors (A_rhcp, A_lhcp along the rows).
     """
 
-    if not all(pattern.polarization == ("thetapol", "phipol")):
-        raise ValueError("Pattern polarization must be defined with spherical component vectors.")
+    # phi and theta are used for their shapes only, matrix is not dependent on the values.
+    # This keeps the shape of the matrix consistent with the other projection matrices
+    ones_shaped = np.ones_like(phi)
 
-    if "phitheta" in pattern.coords.keys():
-        theta_m, phi_m = pattern.theta, pattern.phi 
+    return np.array([
+        [ones_shaped / np.sqrt(2), 1j * ones_shaped / np.sqrt(2)],  # advance phi component by 90 deg for rhcp
+        [ones_shaped / np.sqrt(2), -1j * ones_shaped / np.sqrt(2)]  # delay phi component by 90 deg for lhcp
+    ])
+
+
+def L2_spherical(phi, theta, deg: bool = True):
+    """
+    Projection matrix that converts from A_theta, A_phi component vectors (along the columns) to
+    Ludwig's II definition polarization vectors (A_l2co, A_l2cross along the rows).
+    """
+
+    # convert to radians
+    theta, phi = np.deg2rad(theta), np.deg2rad(phi)
+
+    A = np.array(
+        [[np.cos(phi), -np.cos(theta) * np.sin(phi)], 
+         [np.cos(theta) * np.sin(phi), np.cos(phi)]],
+    )
+    with np.errstate(all='ignore'):
+        cosEl = np.sqrt(1 - np.sin(theta) ** 2 * np.sin(phi) ** 2)
+        A *= np.where(cosEl == 0, 0, 1 / cosEl)
+
+    return A
+
+
+def spherical_L2(phi, theta, deg: bool=True):
+    """
+    Projection matrix that converts from A_l2co, A_l2cross component vectors (along the columns) to
+    A_theta, A_phi component vectors
+    """
+    # invert the orthogonal projection matrix
+    return np.swapaxes(L2_spherical(phi, theta, deg=True), 0, 1)
+
+
+def spherical_cp(phi, theta, deg: bool=True):
+    """
+    Projection matrix that converts from A_rhcp, A_lhcp component vectors (along the columns) to
+    A_theta, A_phi component vectors
+    """
+    # invert the orthogonal projection matrix
+    return np.swapaxes(cp_spherical(phi, theta, deg=True), 0, 1)
+
+
+def spherical_rectangular(phi, theta, deg: bool=True):
+    """
+    Projection matrix that converts from A_rhcp, A_lhcp component vectors (along the columns) to
+    A_theta, A_phi component vectors
+    """
+    # invert the orthogonal projection matrix
+    return np.swapaxes(rectangular_spherical(phi, theta, deg=True), 0, 1)
+
+
+def spherical_spherical(phi, theta, deg=True):
+    """
+    Identity projection matrix
+    """
+    return np.array(
+        [[np.ones_like(phi), np.zeros_like(phi)], 
+         [np.zeros_like(phi), np.ones_like(phi)]],
+    )
+
+
+def project_polarization(pattern: ldarray, basis: str) -> ldarray:
+    """
+    Project far-field polarization to a new basis.
+
+    Parameters
+    ----------
+    pattern: ldarray
+        labeled numpy array with a complete set of polarization vectors.
+    basis: {"rectangular", "spherica", "l2x"}
+        desired polarization basis
+    """
+    sp_dims = [p for p in pattern.coords.keys() if p in ("phi", "theta", "az", "el", "u", "v", "w")]
+    flat_sp_dims = [p for p in pattern.coords.keys() if p in ("phitheta", "azel", "uv", "uvw")]
+
+    flat = bool(len(flat_sp_dims))
+
+    # determine coordinate frame
+    if flat:
+        cf = flat_sp_dims[0]
     else:
-        pattern = np.transpose(pattern, (..., "theta", "phi"))
-        theta_m, phi_m = np.meshgrid(pattern.theta, pattern.phi, indexing="ij")
+        cf = "".join(sorted(sp_dims))
 
-    # convert to radians
-    theta_m, phi_m = np.deg2rad(theta_m), np.deg2rad(phi_m)
+    # convert spatial coordinates to phi/theta
+    if cf == "phitheta":
+        if not flat:
+            phi, theta = _create_meshgrid(pattern.phi, pattern.theta)
+        else:
+            phi, theta = pattern.phi, pattern.theta
+    elif cf == "azel":
+        phi, theta = phitheta_azel(pattern.az, pattern.el, flat=flat)
+    elif cf == "uv":
+        phi, theta = phitheta_uv(pattern.u, pattern.v, flat=flat)
+    elif cf == "uvw":
+        phi, theta = phitheta_uvw(pattern.u, pattern.v, pattern.w, flat=flat)
 
-    # transformation matrix that converts from A_theta, A_phi component vectors (along the columns)
-    # to Ax, Ay, Az (rows).
-    A = np.array(
-        [
-            [np.cos(theta_m) * np.cos(phi_m), -np.sin(phi_m)],
-            [np.cos(theta_m) * np.sin(phi_m), np.cos(phi_m)],
-            [-np.sin(theta_m), np.zeros_like(phi_m)],
-        ],
-    )
+    # get projection matrix to convert to spherical polarization basis from current basis
+    if set(("x", "y", "z")).issubset(pattern.polarization):
+        Asp = spherical_rectangular(phi, theta)
+    elif set(("L2_co", "L2_cross")).issubset(pattern.polarization):
+        Asp = spherical_L2(phi, theta)
+    elif set(("rhcp", "lhcp")).issubset(pattern.polarization):
+        Asp = spherical_cp(phi, theta)
+    else:
+        Asp = spherical_spherical(phi, theta)
 
-    coords = dict(**pattern.coords)
-    coords["polarization"] = ["x", "y", "z"]
+    # get projection matrix to convert to desired polarization from spherical
+    A = dict(
+        spherical = spherical_spherical(phi, theta),
+        rectangular = rectangular_spherical(phi, theta),
+        L2 = L2_spherical(phi, theta),
+        cp = cp_spherical(phi, theta)
+    )[basis]
 
-    # use "t" for spatial axis if phi and theta are flattened into a single dimension, otherwise use "tp"
-    tp_axis = "t" if "phitheta" in pattern.coords.keys() else "tp"
-    # matrix multiply by the transformation matrix to get rectangular polarization vectors
-    return ldarray(
-        np.einsum(f"nm{tp_axis},m...{tp_axis}->n...{tp_axis}", A, pattern), coords=coords
-    )
+    # combine projection matrices
+    sp_axis = "abc"[:len(sp_dims) + len(flat_sp_dims)]
+    A_proj = np.einsum(f"ij{sp_axis},jk{sp_axis}->ik{sp_axis}", A, Asp)
+
+    # apply projection matrix
+    pattern_t = pattern.transpose(("polarization", ..., *sp_dims, *flat_sp_dims))
+    patt_projected = np.einsum(f"nm{sp_axis},m...{sp_axis}->n...{sp_axis}", A_proj, pattern_t)
+
+    # add coordinates
+    coords = dcopy(pattern_t.coords)
+    coords["polarization"] = dict(
+        rectangular = ("x", "y", "z"),
+        spherical = ("phipol", "thetapol"),
+        l2x=("L2_co", "L2_cross"),
+        cp=("rhcp", "lhcp")
+    )[basis]
+
+    return ldarray(patt_projected, coords=coords, attrs=pattern.attrs)
 
 
-def pattern_rectangular2spherical(pattern: ldarray):
-    """
-    Project pattern from cartesian polarization vectors to spherical polarization.
-
-    """
-    if not all(pattern.polarization == ("x", "y", "z")):
-        raise ValueError("Pattern polarization must be defined with cartesian component vectors.")
-
-    pattern = np.transpose(pattern, (..., "theta", "phi"))
-
-    theta_m, phi_m = np.meshgrid(pattern.theta, pattern.phi, indexing="ij")
-
-    # convert to radians
-    theta_m, phi_m = np.deg2rad(theta_m), np.deg2rad(phi_m)
-
-    # transformation matrix that converts from Ax, Ay, Az component vectors (along the columns) 
-    # to A_theta, A_phi (rows).
-    A = np.array(
-        [
-            [np.cos(theta_m) * np.cos(phi_m), np.cos(theta_m) * np.sin(phi_m), -np.sin(theta_m)],
-            [-np.sin(phi_m), np.cos(phi_m), np.zeros_like(phi_m)],
-        ],
-    )
-
-    coords = dict(**pattern.coords)
-    coords["polarization"] = ["thetapol", "phipol"]
-
-    # matrix multiply by the transformation matrix to get spherical polarization vectors
-    return ldarray(
-        np.einsum("nmtp,m...tp->n...tp", A, pattern), coords=coords
-    )
-
-def pattern_spherical2cp(pattern: ldarray):
-    """
-    Project pattern from spherical polarization to circular polarization
-    """
-    if not all(pattern.polarization == ("thetapol", "phipol")):
-        raise ValueError("Pattern polarization must be defined with spherical component vectors.")
-
-    pattern = np.transpose(pattern, (..., "theta", "phi"))
-    
-    # project phi/theta to specified polarization. project vectors project from thetapol, phipol to 
-    # rhcp, lhcp
-    A = [
-        [1 / np.sqrt(2), 1j / np.sqrt(2)],  # advance phi component by 90 deg for rhcp
-        [1 / np.sqrt(2), -1j / np.sqrt(2)]  # delay phi component by 90 deg for lhcp
-    ]
-
-    coords = dict(**pattern.coords)
-    coords["polarization"] = ["rhcp", "lhcp"]
-
-    # matrix multiply by the transformation matrix to get spherical polarization vectors
-    return ldarray(
-        np.einsum("nm,m...tp->n...tp", A, pattern), coords=coords
-    )
-
-def pattern_spherical2azel(pattern: ldarray):
-    """
-    Project pattern from spherical polarization to Ludwig's II definition.
-    """
-    if not all(pattern.polarization == ("thetapol", "phipol")):
-        raise ValueError("Pattern polarization must be defined with spherical component vectors.")
-
-    pattern = np.transpose(pattern, (..., "theta", "phi"))
-    
-    theta_m, phi_m = np.meshgrid(pattern.theta, pattern.phi, indexing="ij")
-
-    # convert to radians
-    theta_m, phi_m = np.deg2rad(theta_m), np.deg2rad(phi_m)
-
-    # rows are az, el; columns are thetapol, phipol
-    A = np.array(
-        [[np.cos(phi_m), -np.cos(theta_m) * np.sin(phi_m)], 
-         [np.cos(theta_m) * np.sin(phi_m), np.cos(phi_m)]],
-    )
-    with np.errstate(all='ignore'):
-        cosEl = np.sqrt(1 - np.sin(theta_m) ** 2 * np.sin(phi_m) ** 2)
-        A *= np.where(cosEl == 0, 0, 1 / cosEl)
-
-    coords = dict(**pattern.coords)
-    coords["polarization"] = ["l2_az", "l2_el"]
-
-    # matrix multiply by the transformation matrix to get new polarization vectors
-    return ldarray(
-        np.einsum("nmtp,m...tp->n...tp", A, pattern), coords=coords
-    )
-
-def pattern_azel2spherical(pattern: ldarray):
-    """
-    Project pattern from Ludwig's II definition to spherical polarization.
-    """
-    if not all(pattern.polarization == ("l2_az", "l2_el")):
-        raise ValueError("Pattern polarization must be defined with spherical component vectors.")
-
-    pattern = np.transpose(pattern, (..., "theta", "phi"))
-
-    theta_m, phi_m = np.meshgrid(pattern.theta, pattern.phi, indexing="ij")
-
-    # convert to radians
-    theta_m, phi_m = np.deg2rad(theta_m), np.deg2rad(phi_m)
-    
-    # rows are az, el; columns are thetapol, phipol
-    A = np.array(
-        [[np.cos(phi_m), -np.cos(theta_m) * np.sin(phi_m)], 
-         [np.cos(theta_m) * np.sin(phi_m), np.cos(phi_m)]],
-    )
-    with np.errstate(all='ignore'):
-        cosEl = np.sqrt(1 - np.sin(theta_m) ** 2 * np.sin(phi_m) ** 2)
-        A *= np.where(cosEl == 0, 0, 1 / cosEl)
-
-    # take inverse of A to reverse the projection. Matrix is orthogonal.
-    A_inv = np.transpose(A, (1, 0, 2, 3))
-
-    coords = dict(**pattern.coords)
-    coords["polarization"] = ["thetapol", "phipol"]
-
-    # matrix multiply by the transformation matrix to get new polarization vectors
-    return ldarray(
-        np.einsum("nmtp,m...tp->n...tp", A_inv, pattern), coords=coords
-    )
