@@ -458,8 +458,16 @@ def project_polarization(pattern: ldarray, basis: str) -> ldarray:
     # determine coordinate frame
     if flat:
         cf = flat_sp_dims[0]
-    else:
+    elif len(sp_dims):
         cf = "".join(sorted(sp_dims))
+    # use spatial coordinates from attributes if not found in dimensional coordinates
+    else:
+        attr_sp_coords = [p for p in pattern.attrs.keys() if p in ("phi", "theta", "az", "el", "u", "v", "w")]
+
+        cf = "".join(sorted(attr_sp_coords))
+        pattern = pattern.expand(**{cf: 0})
+        flat = True
+        flat_sp_dims = [cf]
 
     # convert spatial coordinates to phi/theta
     if cf == "phitheta":
@@ -501,7 +509,7 @@ def project_polarization(pattern: ldarray, basis: str) -> ldarray:
     patt_projected = np.einsum(f"nm{sp_axis},m...{sp_axis}->n...{sp_axis}", A_proj, pattern_t)
 
     # add coordinates
-    coords = dcopy(pattern_t.coords)
+    coords = dict(**pattern_t.coords)
     coords["polarization"] = dict(
         rectangular = ("x", "y", "z"),
         spherical = ("phipol", "thetapol"),
