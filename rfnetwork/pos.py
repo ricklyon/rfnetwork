@@ -84,7 +84,6 @@ class RXAntenna(ldarray):
     def receive_from_scatterer(
         self, 
         obj: Scatterer,
-        frequency: float    
     ):
         """
         Compute received field at the terminals of an RX antenna, from a scattering object.
@@ -102,7 +101,7 @@ class RXAntenna(ldarray):
             propagation distance in meters from center of scatterer to rx antenna
             
         """
-
+        frequency = obj.frequency
         lam0 = const.c0 / frequency
         beta = 2 * np.pi / lam0
 
@@ -210,7 +209,8 @@ class Scatterer(pv.PolyData):
         rotation: Rotation = None,
         velocity: tuple = None, 
         max_edge_len: float = None,
-        max_snapshots: int = 2,
+        max_interactions: int = 1,
+        use_as_source: bool = False,
         **kwargs
     ):
 
@@ -254,16 +254,13 @@ class Scatterer(pv.PolyData):
         self.position = np.average(result.cell_centers().points, axis=0)
 
         # number of snapshots
-        self.n_snapshots = 0
+        self.n_interactions = 0
 
         # magnetic and electric surface current density on each face
-        self.Ms = ldarray(
-            np.zeros((max_snapshots, self.n_cells, 3), order="C", dtype=np.complex64),
-            coords = dict(td_ns=np.zeros(max_snapshots), cells=range(self.n_cells), polarization=("x", "y", "z"))
-        )
-        self.Js = self.Ms.copy()
+        self.set_max_iteractions(max_interactions)
 
         self.frequency = None
+        self.use_as_source = use_as_source
 
         if velocity is None:
             self.velocity = np.array((0, 0, 0))
@@ -274,6 +271,13 @@ class Scatterer(pv.PolyData):
         # magnetic and electric surface current density on each face
         self.set_frequency(None)
 
+    def set_max_interactions(self, max_interactions):
+        self.Ms = ldarray(
+            np.zeros((max_interactions, self.n_cells, 3), order="C", dtype=np.complex64),
+            coords = dict(td_ns=np.zeros(max_interactions), cells=range(self.n_cells), polarization=("x", "y", "z"))
+        )
+        self.Js = self.Ms.copy()
+
     def set_frequency(self, frequency):
         """
         Set the frequency of the surface currents. Resets any existing data
@@ -281,7 +285,7 @@ class Scatterer(pv.PolyData):
         self.Ms[:] = 0
         self.Js[:] = 0
         self.frequency = frequency
-        self.n_snapshots = 0
+        self.n_interactions = 0
 
     def illuminate(
         self, src: Union[TXAntenna, Scatterer],
@@ -303,8 +307,8 @@ class Scatterer(pv.PolyData):
         
         """
 
-        if self.n_snapshots == len(self.Js):
-            raise RuntimeError(f"Already reached maximum number of snapshots: {len(self.Js)}")
+        if self.n_interactions == len(self.Js):
+            raise RuntimeError(f"Already reached maximum number of interactions: {len(self.Js)}")
 
         eta0 = const.eta0
         lam0 = const.c0 / self.frequency
@@ -397,12 +401,12 @@ class Scatterer(pv.PolyData):
         # time delay in nanoseconds
         td_ns = (r / const.c0) * 1e9
 
-        self.Js[self.n_snapshots] = js_at_faces
-        self.Ms[self.n_snapshots] = ms_at_faces
-        self.Js.coords["td_ns"][self.n_snapshots] = td_ns
-        self.Ms.coords["td_ns"][self.n_snapshots] = td_ns
+        self.Js[self.n_interactions] = js_at_faces
+        self.Ms[self.n_interactions] = ms_at_faces
+        self.Js.coords["td_ns"][self.n_interactions] = td_ns
+        self.Ms.coords["td_ns"][self.n_interactions] = td_ns
 
-        self.n_snapshots += 1
+        self.n_interactions += 1
 
     def get_scattering_rE(
         self,
@@ -410,7 +414,7 @@ class Scatterer(pv.PolyData):
         phi: np.ndarray, 
         n_threads: int = 8,
         flat: bool = False,
-        snapshots: int = None
+        interactions: int = None
     ) -> ldarray:
         """
         Compute far-field scattering pattern for the surface currents on an object.
@@ -431,12 +435,12 @@ class Scatterer(pv.PolyData):
             rE field values. labeled numpy array with dimensions (polarization, frequency, phitheta)
         """
 
-        if snapshots is None:
-            snapshots = np.arange(self.n_snapshots)
+        if interactions is None:
+            interactions = np.arange(self.n_interactions)
         else:
-            snapshots = np.atleast_1d(snapshots)
+            interactions = np.atleast_1d(interactions)
 
-        if np.max(snapshots) >= self.n_snapshots or self.frequency is None:
+        if np.max(interactions) >= self.n_interactions or self.frequency is None:
             raise ValueError("Did not find surface current data.")
         
         frequency = np.atleast_1d(self.frequency)
@@ -479,9 +483,9 @@ class Scatterer(pv.PolyData):
         J_xyz = np.array(np.swapaxes(self.Js, -1, -2), order="C", dtype=np.complex64)
         M_xyz = np.array(np.swapaxes(self.Ms, -1, -2), order="C", dtype=np.complex64)
 
-        snapshot_td = [self.Js.coords["td_ns"][i] for i in snapshots]
+        snapshot_td = [self.Js.coords["td_ns"][i] for i in interactions]
         result = ldarray(
-            np.zeros((len(snapshots), 2, 1, len(theta_f)), dtype=np.complex64),
+            np.zeros((len(interactions), 2, 1, len(theta_f)), dtype=np.complex64),
             coords=dict(
                 td_ns=snapshot_td, polarization=["thetapol", "phipol"], frequency=frequency, phitheta=range(len(theta_f))
             ),
@@ -489,7 +493,7 @@ class Scatterer(pv.PolyData):
         )
 
         # compute far-field for each snapshot
-        for i, s in enumerate(snapshots):
+        for i, s in enumerate(interactions):
             ff_data["data"][:] = 0
             core.core_func.nf2ff_flat(J_xyz[i], M_xyz[i], cell_pos, cell_ds, ff_data, n_threads)
 
@@ -510,41 +514,39 @@ class Scene():
         self.tx_ant = [tx_antenna] if isinstance(tx_antenna, TXAntenna) else tx_antenna
         self.frequency = frequency
 
-    def generate_channel_model(self, objects: List[Scatterer], time_step: float = 0, n_snapshots: int = 1):
+    def generate_channel_model(self, objects: List[Scatterer], time: float = 0, n_interactions: int = 0):
 
         objects = dcopy(objects)
 
-        shape = (n_snapshots, self.rx_ant.n_rx, len(self.tx_ant), len(objects))
+        n_interactions_w_tx = n_interactions + len(self.tx_ant)
 
-        tap_td = np.zeros(shape)
-        tap_gain = np.zeros(shape, dtype=np.complex64)
-
-        print(f"Simulating Channel Model...")
-
-        for i, t in enumerate(n_snapshots):
-
-            for obj in objects:
-                # increment obj position by the velocity vector
-                obj.points += (obj.velocity * time_step)
-
+        for obj in objects:
+            obj.set_max_interactions(n_interactions_w_tx)
+            obj.set_frequency(self.frequency)
+            # increment obj position by the velocity vector
+            obj.points += (obj.velocity * time)
+            # illuminate objects from the source antennas
             for j, src in self.tx_ant:
+                obj.illuminate(src)
 
-                for k, obj in enumerate(objects):
+        # illuminate from object to object
+        n_interactions = len(self.tx_ant)
 
-                    obj.reset_currents()
-                    obj.illuminate(src, self.frequency)
+        # pick an object to act as a source
+        obj_sources = [obj_src for obj_src in objects if obj_src.use_as_source]
 
-                    # propagate the scattered fields back to the RX antennas
-                    e_at_rx = self.rx_ant.receive_from_scatterer(obj, self.frequency)
+        for n in n_interactions:
+            for obj_src in obj_sources:
+                # objects that have interaction slots open
+                obj_open_slots = [obj for obj in objects if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
 
-                    tx_obj_r = np.linalg.norm(obj.position - src.position)
-                    rx_obj_r = np.linalg.norm(obj.position - self.rx_ant.position, axis=-1)
+                for obj in obj_open_slots:
+                    obj.illuminate(obj_src)
 
-                    tap_td[i, :, j, k] = utils.complex_gain_to_td(self.frequency, tx_obj_r + rx_obj_r, e_at_rx) 
-                    tap_gain[i, :, j * 2: (j * 2) + 2] = e_at_rx
-
-        return tap_td, tap_gain
-
+        for k, obj in enumerate(objects):
+            # propagate the scattered fields back to the RX antennas
+            e_at_rx = self.rx_ant.receive_from_scatterer(obj)
+                
 
     def rcs(
         self,
