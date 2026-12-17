@@ -251,13 +251,13 @@ class Scatterer(pv.PolyData):
         self.spherical = spherical
 
         # center of object
-        self.position = np.average(result.cell_centers().points, axis=0)
+        self.base_position = np.array(self.position)
 
         # number of snapshots
         self.n_interactions = 0
 
         # magnetic and electric surface current density on each face
-        self.set_max_iteractions(max_interactions)
+        self.set_max_interactions(max_interactions)
 
         self.frequency = None
         self.use_as_source = use_as_source
@@ -267,6 +267,16 @@ class Scatterer(pv.PolyData):
         else:
             self.velocity = np.array(velocity)
 
+    @property
+    def position(self):
+        return np.average(self.cell_centers().points, axis=0)
+
+    def move_to_time(self, time: float):
+        # move back to base position
+        self.points -= (self.position - self.base_position)
+        # move from time 0 to desired time
+        self.points += (self.velocity * time)
+    
     def reset_currents(self):
         # magnetic and electric surface current density on each face
         self.set_frequency(None)
@@ -347,14 +357,18 @@ class Scatterer(pv.PolyData):
         if isinstance(src, TXAntenna):
             gain_at_faces = src.sel(frequency=self.frequency).interpolate(az=obj_az, el=obj_el, flat=True)
             e_inc = gain_at_faces * np.sqrt(src.power * (2 * eta0 / (4 * np.pi * obj_src_r**2))) * np.exp(-1j * beta * obj_src_r)
+            # expand td_ns dimension
+            e_inc = e_inc.expand(td_ns = 0)
         # if source is scatterer
         else:
-            phi, theta = antennas.azel_phitheta(az=obj_az, el=obj_el, flat=True)
-            re_inc = src.get_scattering_rE(theta=theta, phi=phi)
+            phi, theta = antennas.phitheta_azel(az=obj_az, el=obj_el, flat=True)
+            re_inc = src.get_scattering_rE(theta=theta, phi=phi, flat=True)
             # TODO: check this is correct
             e_inc = re_inc * (np.exp(-1j * beta * obj_src_r) / (obj_src_r**2))
 
-        # result shape is polarization, azel. Cast as numpy array to avoid overhead
+        # ensure polarization is in rectangular basis
+        # TODO: move this into the init function of TXantnna and scatterer.
+        e_inc = antennas.project_polarization(e_inc, "rectangular")
 
         # scale the incident e-field by the effective area of the face that is facing towards the source.
         # cell is facing the source if the dot product between the face normal and poynting vector
@@ -387,7 +401,10 @@ class Scatterer(pv.PolyData):
         
         e_inc = e_inc * eff_area
         # transpose to faces, polarization
-        e_inc = e_inc.T
+        e_inc = e_inc.transpose((..., "polarization"))
+        # remove unitary frequency dimension
+        if "frequency" in e_inc.coords.keys():
+            e_inc = e_inc.squeeze("frequency")
 
         # cross product with propagation direction vector to get incident h field, H = k^ x E / eta0
         h_inc = np.cross(poynting_v, e_inc) / eta0
@@ -401,12 +418,15 @@ class Scatterer(pv.PolyData):
         # time delay in nanoseconds
         td_ns = (r / const.c0) * 1e9
 
-        self.Js[self.n_interactions] = js_at_faces
-        self.Ms[self.n_interactions] = ms_at_faces
-        self.Js.coords["td_ns"][self.n_interactions] = td_ns
-        self.Ms.coords["td_ns"][self.n_interactions] = td_ns
+        # create new interaction for each existing interaction
+        for i, td_ns_base in enumerate(e_inc.td_ns):
+            if self.n_interactions < len(self.Js):
+                self.Js[self.n_interactions] = js_at_faces[i]
+                self.Ms[self.n_interactions] = ms_at_faces[i]
+                self.Js.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
+                self.Ms.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
 
-        self.n_interactions += 1
+                self.n_interactions += 1
 
     def get_scattering_rE(
         self,
@@ -445,13 +465,12 @@ class Scatterer(pv.PolyData):
         
         frequency = np.atleast_1d(self.frequency)
 
-        theta = np.unique(theta)
-        phi = np.unique(phi)
-
         # form into meshgrid, then flatten
         if flat:
             theta_f, phi_f = theta.flatten(), phi.flatten()
         else:
+            theta = np.unique(theta)
+            phi = np.unique(phi)
             th_m, phi_m = np.meshgrid(theta, phi, indexing="ij")
             theta_f = th_m.flatten()
             phi_f = phi_m.flatten()
@@ -508,44 +527,71 @@ class Scatterer(pv.PolyData):
 
 class Scene():
 
-    def __init__(self, rx_antenna: RXAntenna, tx_antenna: List[TXAntenna], frequency: float):
+    def __init__(self, rx_antenna: RXAntenna, tx_antenna: List[TXAntenna], objects: List[Scatterer], frequency: float):
 
         self.rx_ant = rx_antenna
         self.tx_ant = [tx_antenna] if isinstance(tx_antenna, TXAntenna) else tx_antenna
         self.frequency = frequency
 
-    def generate_channel_model(self, objects: List[Scatterer], time: float = 0, n_interactions: int = 0):
-
-        objects = dcopy(objects)
-
+        self.objects = objects
+        
+    def generate_channel_model(self, time: float = 0, n_interactions: int = 0):
+        """
+        
+        """
         n_interactions_w_tx = n_interactions + len(self.tx_ant)
 
-        for obj in objects:
+        # TODO: use dot product of position vectors to mask faces that are blocked, 
+        # do this during the transmit step first, then work on interactions
+        for obj in self.objects:
+            # set all objects to base position (time zero)
+            obj.move_to_time(time)
+
             obj.set_max_interactions(n_interactions_w_tx)
             obj.set_frequency(self.frequency)
-            # increment obj position by the velocity vector
-            obj.points += (obj.velocity * time)
+
             # illuminate objects from the source antennas
-            for j, src in self.tx_ant:
+            for src in self.tx_ant:
                 obj.illuminate(src)
 
-        # illuminate from object to object
-        n_interactions = len(self.tx_ant)
-
         # pick an object to act as a source
-        obj_sources = [obj_src for obj_src in objects if obj_src.use_as_source]
+        obj_sources = [obj_src for obj_src in self.objects if obj_src.use_as_source]
 
-        for n in n_interactions:
+        # number of interactions does not include transmit source
+        for n in range(n_interactions):
             for obj_src in obj_sources:
                 # objects that have interaction slots open
-                obj_open_slots = [obj for obj in objects if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
+                obj_open_slots = [obj for obj in self.objects if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
 
                 for obj in obj_open_slots:
                     obj.illuminate(obj_src)
 
-        for k, obj in enumerate(objects):
+        e_at_rx = []
+        # propagate scattering fields back to the receiver
+        for i, obj in enumerate(self.objects):
             # propagate the scattered fields back to the RX antennas
-            e_at_rx = self.rx_ant.receive_from_scatterer(obj)
+            e_at_rx += [self.rx_ant.receive_from_scatterer(obj).transpose(("td_ns", ...))]
+
+        dim = "td_ns"
+        cat_data = np.concatenate(e_at_rx, axis=0)
+        cat_coords = np.round(np.concatenate([e.td_ns for e in e_at_rx]), decimals=6)
+
+        # Find unique values and the "inverse", which is a list of indices of the first value
+        # in the list it is equal to.
+        unique_coords, inverse, counts = np.unique(
+            cat_coords, return_inverse=True, return_counts=True
+        )
+        
+        # sum rows with the same time delay
+        summed = np.zeros((len(unique_coords),)+ cat_data.shape[1:], dtype=e_at_rx[0].dtype)
+        np.add.at(summed, inverse, cat_data)
+
+        channel_model = ldarray(
+            summed,
+            coords = {dim: unique_coords, **{k: v for k, v in tuple(e_at_rx[0].coords.items())[1:]}}
+        )
+
+        return channel_model
                 
 
     def rcs(
@@ -594,7 +640,7 @@ class Scene():
             obj.illuminate(src)
 
         # received power at rx antennas
-        e_rx = self.rx_ant.receive_from_scatterer(obj, self.frequency)
+        e_rx = self.rx_ant.receive_from_scatterer(obj)
 
         # convert to desired polarization.
         e_rx = antennas.project_polarization(e_rx, pol_basis)

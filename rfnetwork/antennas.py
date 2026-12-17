@@ -447,7 +447,7 @@ def project_polarization(pattern: ldarray, basis: str) -> ldarray:
     ----------
     pattern: ldarray
         labeled numpy array with a complete set of polarization vectors.
-    basis: {"rectangular", "spherica", "l2x"}
+    basis: {"rectangular", "spherical", "L2"}
         desired polarization basis
     """
     sp_dims = [p for p in pattern.coords.keys() if p in ("phi", "theta", "az", "el", "u", "v", "w")]
@@ -513,7 +513,7 @@ def project_polarization(pattern: ldarray, basis: str) -> ldarray:
     coords["polarization"] = dict(
         rectangular = ("x", "y", "z"),
         spherical = ("phipol", "thetapol"),
-        l2x=("L2_co", "L2_cross"),
+        L2=("L2_co", "L2_cross"),
         cp=("rhcp", "lhcp")
     )[basis]
 
