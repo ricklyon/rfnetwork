@@ -48,20 +48,7 @@ frequency = tx_ant.frequency[0]
 lam0 = rfn.const.c0 / frequency
 # xyz location of sphere in meters
 
-
-
 radius = 0.1
-
-# %%
-#  Build Models
-# ------------
-rcs = np.zeros((len(radius_list), 3, 3))
-rE = [None] * len(radius_list)
-
-theta = np.arange(-180, 181, 1)
-phi = 0
-
-radius = radius_list[0]
 
 obj1 = rfn.pos.Scatterer(
     pv.Sphere(radius=radius),
@@ -69,7 +56,8 @@ obj1 = rfn.pos.Scatterer(
     small = False,
     max_edge_len=lam0 / 5,
     position = (0, 0, 100),
-    use_as_source=True
+    use_as_source=True,
+    name='obj1'
 )
 
 obj2 = rfn.pos.Scatterer(
@@ -77,18 +65,28 @@ obj2 = rfn.pos.Scatterer(
     spherical=True,
     small = False,
     max_edge_len=lam0 / 5,
-    position = (0, 0, 200),
-    use_as_source=True
+    position = (100, 0, 250),
+    use_as_source=True,
+    name="obj2"
 )
 
 objects = (obj1, obj2)
 scene = rfn.pos.Scene(rx_antenna=rx_ant, tx_antenna=tx_ant, objects=objects, frequency=frequency)
 self = scene
 n_interactions = 2
+time = 0
 
-scene.generate_channel_model(time=0, n_interactions=2)
+
+model = scene.generate_channel_model(time=0, n_interactions=2)
+
+model.plot("td_ns", yfmt="db20", marker=".")
+
+scene.render(interaction=1, scalars="Ms")
+
 
 # todo:
 # use dot product to mask fasces that are behind other objects
 # add surface current plots with selectable time delay
 # 
+
+
