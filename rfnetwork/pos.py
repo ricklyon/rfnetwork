@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from typing import Union, List
 
-from rfnetwork import const, core, antennas, utils
+from rfnetwork import const, core, antennas, utils, conv
 
 class TXAntenna(ldarray):
     """
@@ -24,9 +24,11 @@ class TXAntenna(ldarray):
 
         return obj
 
-    def __init__(self, pattern: ldarray, position: tuple, power: float = 1, **kwargs):
+    def __init__(self, pattern: ldarray, position: tuple, power: float = 1, name: str = "_src_", **kwargs):
         self.position = np.array(position)
         self.power = power
+        self.name = name
+        self.path = [[name]]
 
     def get_image(self):
         """
@@ -44,7 +46,7 @@ class TXAntenna(ldarray):
         im_pos = np.array(self.pos)
         im_pos[1] *= -1
 
-        return TXAntenna(im_patt, im_pos, pwr=self.pwr)
+        return TXAntenna(im_patt, im_pos, pwr=self.pwr, name=self.name + "_im")
 
 
 
@@ -211,6 +213,7 @@ class Scatterer(pv.PolyData):
         max_edge_len: float = None,
         max_interactions: int = 1,
         use_as_source: bool = False,
+        name: str = "_obj_",
         **kwargs
     ):
 
@@ -261,6 +264,7 @@ class Scatterer(pv.PolyData):
 
         self.frequency = None
         self.use_as_source = use_as_source
+        self.name = name
 
         if velocity is None:
             self.velocity = np.array((0, 0, 0))
@@ -288,6 +292,8 @@ class Scatterer(pv.PolyData):
         )
         self.Js = self.Ms.copy()
 
+        self.path = [list() for i in range(max_interactions)]
+
     def set_frequency(self, frequency):
         """
         Set the frequency of the surface currents. Resets any existing data
@@ -296,15 +302,20 @@ class Scatterer(pv.PolyData):
         self.Js[:] = 0
         self.frequency = frequency
         self.n_interactions = 0
+        self.path = [list() for i in range(len(self.Js))]
 
     def illuminate(
-        self, src: Union[TXAntenna, Scatterer],
+        self, src: Union[TXAntenna, Scatterer], interaction: int = 0
     ):
         """
         Illuminate the faces on an object from a source antenna and compute the resulting surface currents.
         
         Parameters
         ----------
+        src: TXAntenna | Scatterer
+            source object
+        interaction: int, default: 0
+            interaction index to use as the source current on the source object. 
 
         Returns
         -------
@@ -362,7 +373,7 @@ class Scatterer(pv.PolyData):
         # if source is scatterer
         else:
             phi, theta = antennas.phitheta_azel(az=obj_az, el=obj_el, flat=True)
-            re_inc = src.get_scattering_rE(theta=theta, phi=phi, flat=True)
+            re_inc = src.get_scattering_rE(theta=theta, phi=phi, interaction=interaction, flat=True)
             # TODO: check this is correct
             e_inc = re_inc * (np.exp(-1j * beta * obj_src_r) / (obj_src_r**2))
 
@@ -415,18 +426,20 @@ class Scatterer(pv.PolyData):
 
         # distance from source to object center
         r = np.linalg.norm(self.position - src.position)
-        # time delay in nanoseconds
+        # time delay in nanoseconds from source to scatterer center
         td_ns = (r / const.c0) * 1e9
 
-        # create new interaction for each existing interaction
-        for i, td_ns_base in enumerate(e_inc.td_ns):
-            if self.n_interactions < len(self.Js):
-                self.Js[self.n_interactions] = js_at_faces[i]
-                self.Ms[self.n_interactions] = ms_at_faces[i]
-                self.Js.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
-                self.Ms.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
+        # create new interaction on the receiving object
+        td_ns_base = e_inc.td_ns[0]
+        self.Js[self.n_interactions] = js_at_faces
+        self.Ms[self.n_interactions] = ms_at_faces
+        self.Js.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
+        self.Ms.coords["td_ns"][self.n_interactions] = td_ns_base + td_ns
 
-                self.n_interactions += 1
+        # append to the bounce path of the source and add new interaction path
+        self.path[self.n_interactions] += src.path[interaction] + [self.name]
+
+        self.n_interactions += 1
 
     def get_scattering_rE(
         self,
@@ -434,7 +447,7 @@ class Scatterer(pv.PolyData):
         phi: np.ndarray, 
         n_threads: int = 8,
         flat: bool = False,
-        interactions: int = None
+        interaction: int = None
     ) -> ldarray:
         """
         Compute far-field scattering pattern for the surface currents on an object.
@@ -448,6 +461,9 @@ class Scatterer(pv.PolyData):
             spatial theta values in degrees. These are pair-wise points with phi and must have the same length.
         phi : np.ndarray | float
             spatial phi values in degrees. These are pair-wise points with phi and must have the same length.
+        interaction: int, optional
+            interaction index to get scattering data for. If not provided, patterns for all available interactions 
+            on the object will be computed.
 
         Returns
         -------
@@ -455,12 +471,12 @@ class Scatterer(pv.PolyData):
             rE field values. labeled numpy array with dimensions (polarization, frequency, phitheta)
         """
 
-        if interactions is None:
-            interactions = np.arange(self.n_interactions)
+        if interaction is None:
+            interaction = np.arange(self.n_interactions)
         else:
-            interactions = np.atleast_1d(interactions)
+            interaction = np.atleast_1d(interaction)
 
-        if np.max(interactions) >= self.n_interactions or self.frequency is None:
+        if np.max(interaction) >= self.n_interactions or self.frequency is None:
             raise ValueError("Did not find surface current data.")
         
         frequency = np.atleast_1d(self.frequency)
@@ -498,25 +514,25 @@ class Scatterer(pv.PolyData):
             working_grid_float = np.zeros((n_threads, n_cells), dtype=np.float32, order="C")
         )
 
-        # transpose surface currents so shape is 3 x n_cells
-        J_xyz = np.array(np.swapaxes(self.Js, -1, -2), order="C", dtype=np.complex64)
-        M_xyz = np.array(np.swapaxes(self.Ms, -1, -2), order="C", dtype=np.complex64)
+        # transpose surface currents so shape is 3 x n_cell. Use currents for selected interaction index
+        J_xyz = np.array(np.swapaxes(self.Js[interaction], -1, -2), order="C", dtype=np.complex64)
+        M_xyz = np.array(np.swapaxes(self.Ms[interaction], -1, -2), order="C", dtype=np.complex64)
 
-        snapshot_td = [self.Js.coords["td_ns"][i] for i in interactions]
+        snapshot_td = [self.Js.coords["td_ns"][i] for i in interaction]
         result = ldarray(
-            np.zeros((len(interactions), 2, 1, len(theta_f)), dtype=np.complex64),
+            np.zeros((len(interaction), 2, 1, len(theta_f)), dtype=np.complex64),
             coords=dict(
                 td_ns=snapshot_td, polarization=["thetapol", "phipol"], frequency=frequency, phitheta=range(len(theta_f))
             ),
             attrs=dict(theta=theta_f, phi=phi_f)
         )
 
-        # compute far-field for each snapshot
-        for i, s in enumerate(interactions):
+        # compute far-field for each interaction
+        for i, s in enumerate(interaction):
             ff_data["data"][:] = 0
             core.core_func.nf2ff_flat(J_xyz[i], M_xyz[i], cell_pos, cell_ds, ff_data, n_threads)
 
-            result[i] = np.reshape(ff_data["data"], (2, 1, len(theta_f)))
+            result[i] = ff_data["data"].copy()
 
         # reshape into theta/phi
         if not flat:
@@ -527,18 +543,44 @@ class Scatterer(pv.PolyData):
 
 class Scene():
 
-    def __init__(self, rx_antenna: RXAntenna, tx_antenna: List[TXAntenna], objects: List[Scatterer], frequency: float):
-
+    def __init__(
+        self, 
+        rx_antenna: RXAntenna, 
+        tx_antenna: TXAntenna, 
+        objects: List[Scatterer], 
+        frequency: float, 
+        ground_plane: bool = False
+    ):
+        """
+        
+        """
         self.rx_ant = rx_antenna
-        self.tx_ant = [tx_antenna] if isinstance(tx_antenna, TXAntenna) else tx_antenna
+
+        # include image source if there is a ground plane present
+        if ground_plane:
+            self.tx_ant = [tx_antenna, tx_antenna.get_image()]
+        else:
+            self.tx_ant = [tx_antenna]
+
         self.frequency = frequency
 
-        self.objects = objects
+        self.objects = [objects] if isinstance(objects, Scatterer) else objects
         
     def generate_channel_model(self, time: float = 0, n_interactions: int = 0):
         """
-        
+        Compute complex e-field values returned from scene. 
+
+        Parameters
+        ----------
+        time: float, default: 0
+            time at which to compute the channel model. Objects will be moved in the scene to match the given time
+            using their velocity vectors. 
+        n_interactions: int, default: 0
+            number of allowed interactions (or bounces) allowed between objects before truncating the simulation.
+            Default is 0, which computes the path between the source and the objects only, with no interactions between
+            objects.
         """
+
         n_interactions_w_tx = n_interactions + len(self.tx_ant)
 
         # TODO: use dot product of position vectors to mask faces that are blocked, 
@@ -564,7 +606,7 @@ class Scene():
                 obj_open_slots = [obj for obj in self.objects if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
 
                 for obj in obj_open_slots:
-                    obj.illuminate(obj_src)
+                    obj.illuminate(obj_src, interaction=n)
 
         e_at_rx = []
         # propagate scattering fields back to the receiver
@@ -572,9 +614,10 @@ class Scene():
             # propagate the scattered fields back to the RX antennas
             e_at_rx += [self.rx_ant.receive_from_scatterer(obj).transpose(("td_ns", ...))]
 
-        dim = "td_ns"
+        # concatenate interactions from all objects
+        cat_dim = "td_ns"
         cat_data = np.concatenate(e_at_rx, axis=0)
-        cat_coords = np.round(np.concatenate([e.td_ns for e in e_at_rx]), decimals=6)
+        cat_coords = np.round(np.concatenate([e.coords[cat_dim] for e in e_at_rx]), decimals=6)
 
         # Find unique values and the "inverse", which is a list of indices of the first value
         # in the list it is equal to.
@@ -588,7 +631,7 @@ class Scene():
 
         channel_model = ldarray(
             summed,
-            coords = {dim: unique_coords, **{k: v for k, v in tuple(e_at_rx[0].coords.items())[1:]}}
+            coords = {cat_dim: unique_coords, **{k: v for k, v in tuple(e_at_rx[0].coords.items())[1:]}}
         )
 
         return channel_model
@@ -673,3 +716,89 @@ class Scene():
         sig_rcs = (pwr_rx / (tx_ant.power * np.abs(tx_gain_v)**2 * eff_area_rx**2)) * ((4 * np.pi * tx_obj_r**2)**2) 
 
         return sig_rcs
+
+    def _default_tx_render(self):
+
+        tx_x, tx_y, tx_z = (0, 0, 0)
+        w, wz = 0.1, 0.3
+        tx_ant = pv.Pyramid(
+            ((tx_x- w, tx_y- w, tx_z+wz), (tx_x- w, tx_y+ w, tx_z+wz), (tx_x+ w, tx_y+ w, tx_z+wz), (tx_x+ w, tx_y- w, tx_z+wz),
+            (tx_x, tx_y, tx_z))
+        )
+
+        return tx_ant
+
+    def render(
+        self, 
+        interaction: int = None, 
+        cpos: pv.CameraPosition = None, 
+        tx_render: pv.PolyData = None, 
+        scalars="Js", 
+        cmap="nipy_spectral",
+        clim: tuple = None
+    ):
+        """
+        Render the objects in the scene. Distances are not to scale.
+        """
+
+        plotter = pv.Plotter()
+
+        # add antenna rendering for transmitter
+        if tx_render is None:
+            tx_render = self._default_tx_render()
+
+        tx_render.points += self.tx_ant[0].position
+        plotter.add_mesh(tx_render, color="tan")
+
+        # maximum distance of any object
+        max_obj_p = np.max([np.linalg.norm(obj.position) for obj in self.objects])
+
+        plt_bounds = np.array((5, 5, 5))
+
+        scale_factor = plt_bounds / max_obj_p
+        # draw objects
+        for obj in self.objects:
+            # scale object position so entire scene can be viewed easily
+            
+            obj_center_plot = obj.position * scale_factor
+        
+            # move obj to scaled position
+            obj_plot = pv.PolyData(obj).copy()
+            obj_plot.points -= (obj.position - obj_center_plot)
+
+            pos_label = "Position: (" + ", ".join([f"{p:.1f}" for p in obj.position]) + ")"
+            v_label = "Velocity: (" + ", ".join([f"{v:.1f}" for v in obj.velocity]) + ")"
+    
+            # show speed and range
+            plotter.add_point_labels(
+                [obj_center_plot],
+                [obj.name + "\n" + pos_label + "\n" + v_label],
+                font_size=12,
+                point_size=0,
+                shape=None,
+                always_visible=True
+            )
+
+            if interaction is not None:
+                obj_plot.cell_data["Ms"] = conv.db20_lin(np.linalg.norm(obj.Ms[interaction], axis=-1)) 
+                obj_plot.cell_data["Js"] = conv.db20_lin(np.linalg.norm(obj.Js[interaction], axis=-1)) 
+
+                plotter.add_mesh(obj_plot, cmap=cmap, scalars=scalars, clim=clim, opacity=1)
+
+            else:
+                plotter.add_mesh(obj_plot, color="grey")
+
+        # add ground plane
+        if len(self.tx_ant) > 1:
+            gnd = pv.Rectangle(((-5, 0, 0), (5, 0, 0), (5, 0, 8)))
+            gnd = gnd.triangulate().subdivide_adaptive(max_edge_len=0.01, max_n_passes=6)
+
+            gnd.cell_data["values"] = np.random.normal(0, 1, gnd.n_faces)
+            plotter.add_mesh(gnd,  color="green", opacity=0.5, scalars="values", show_scalar_bar=False, cmap="grey")
+
+        cpos = pv.CameraPosition(
+            (-6.6655, 3.5092, -3.4615), (0.9284, 0.0000, 2.3215), (0.2694, 0.9385, 0.2157)
+        )
+        plotter.camera_position = cpos
+        plotter.add_axes()
+        plotter.show()
