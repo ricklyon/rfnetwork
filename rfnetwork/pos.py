@@ -205,7 +205,7 @@ class Scatterer(pv.PolyData):
     def __init__(
         self, 
         obj: pv.PolyData, 
-        name: str,
+        name: str = "_obj_",
         small: bool = False, 
         spherical: bool = False, 
         position: tuple = None,
@@ -566,7 +566,14 @@ class Scene():
 
         self.frequency = frequency
 
+        if isinstance(objects, Scatterer):
+            objects = [objects]
+
         self.objects = {obj.name: obj for obj in objects}
+
+        # check for duplicate names
+        if len(self.objects) < len(objects):
+            raise ValueError("Objects must have unique names.")
 
     def generate_channel_model(self, time: float = 0, n_interactions: int = 0, from_object: str = None):
         """
