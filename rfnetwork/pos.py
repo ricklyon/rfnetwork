@@ -197,14 +197,15 @@ class Scatterer(pv.PolyData):
         #     inplace=False
         # )
 
-        if obj.n_open_edges != 0 or not obj.is_manifold:
-            raise ValueError("Invalid surface mesh, must be closed surface.")
+        # if obj.n_open_edges != 0 or not obj.is_manifold:
+        #     raise ValueError("Invalid surface mesh, must be closed surface.")
 
         return super().__new__(cls, obj, **kwargs)
 
     def __init__(
         self, 
         obj: pv.PolyData, 
+        name: str,
         small: bool = False, 
         spherical: bool = False, 
         position: tuple = None,
@@ -213,7 +214,6 @@ class Scatterer(pv.PolyData):
         max_edge_len: float = None,
         max_interactions: int = 1,
         use_as_source: bool = False,
-        name: str = "_obj_",
         **kwargs
     ):
 
@@ -224,11 +224,14 @@ class Scatterer(pv.PolyData):
         if max_edge_len:
             result = result.subdivide_adaptive(max_edge_len=max_edge_len,  max_n_passes=10)
 
-        # pv.PolyData.__new__ doesn't use the obj argument to initialize the mesh. 
-        # PyVista's PolyData constructor logic lives in __init__, not __new__.
+        # rotate around object origin
+        if rotation is not None:
+            result = result.rotate(rotation)
+            # result.points = np.einsum("ij,...j->...i", rotation.as_matrix(), obj.points)
 
-        if obj.n_open_edges != 0:
-            result = result.fill_holes(hole_size=1.0)
+        if position is not None:
+            # move to position
+            result.points += position
 
         result = result.compute_normals(
             consistent_normals=True,
@@ -236,17 +239,16 @@ class Scatterer(pv.PolyData):
             inplace=False
         )
 
+        result = result.clean()
 
-        # rotate around object origin
-        if rotation is not None:
-            result.points = np.einsum("ij,...j->...i", rotation.as_matrix(), obj.points)
+        result = result.compute_normals(
+            consistent_normals=True,
+            auto_orient_normals=True,
+            inplace=False
+        )
 
-        if position is not None:
-            # move to position
-            result.points += position
-
-        if result.n_open_edges != 0 or not result.is_manifold:
-            raise ValueError("Invalid surface mesh, must be closed surface.")
+        # pv.PolyData.__new__ doesn't use the obj argument to initialize the mesh. 
+        # PyVista's PolyData constructor logic lives in __init__, not __new__.
 
         self.copy_from(result)
         
@@ -564,9 +566,9 @@ class Scene():
 
         self.frequency = frequency
 
-        self.objects = [objects] if isinstance(objects, Scatterer) else objects
-        
-    def generate_channel_model(self, time: float = 0, n_interactions: int = 0):
+        self.objects = {obj.name: obj for obj in objects}
+
+    def generate_channel_model(self, time: float = 0, n_interactions: int = 0, from_object: str = None):
         """
         Compute complex e-field values returned from scene. 
 
@@ -583,9 +585,11 @@ class Scene():
 
         n_interactions_w_tx = n_interactions + len(self.tx_ant)
 
+        recv_objects = self.objects.values() if from_object is None else [self.objects[from_object]]
+
         # TODO: use dot product of position vectors to mask faces that are blocked, 
         # do this during the transmit step first, then work on interactions
-        for obj in self.objects:
+        for obj in self.objects.values():
             # set all objects to base position (time zero)
             obj.move_to_time(time)
 
@@ -597,20 +601,20 @@ class Scene():
                 obj.illuminate(src)
 
         # pick an object to act as a source
-        obj_sources = [obj_src for obj_src in self.objects if obj_src.use_as_source]
+        obj_sources = [obj_src for obj_src in self.objects.values() if obj_src.use_as_source]
 
         # number of interactions does not include transmit source
         for n in range(n_interactions):
             for obj_src in obj_sources:
                 # objects that have interaction slots open
-                obj_open_slots = [obj for obj in self.objects if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
+                obj_open_slots = [obj for obj in self.objects.values() if obj.n_interactions < n_interactions_w_tx and obj is not obj_src]
 
                 for obj in obj_open_slots:
                     obj.illuminate(obj_src, interaction=n)
 
         e_at_rx = []
         # propagate scattering fields back to the receiver
-        for i, obj in enumerate(self.objects):
+        for i, obj in enumerate(recv_objects):
             # propagate the scattered fields back to the RX antennas
             e_at_rx += [self.rx_ant.receive_from_scatterer(obj).transpose(("td_ns", ...))]
 
@@ -734,6 +738,7 @@ class Scene():
         cpos: pv.CameraPosition = None, 
         tx_render: pv.PolyData = None, 
         scalars="Js", 
+        polarization=None,
         cmap="nipy_spectral",
         clim: tuple = None
     ):
@@ -751,16 +756,18 @@ class Scene():
         plotter.add_mesh(tx_render, color="tan")
 
         # maximum distance of any object
-        max_obj_p = np.max([np.linalg.norm(obj.position) for obj in self.objects])
+        max_obj_p = np.max([np.linalg.norm(obj.position) for obj in self.objects.values()])
 
         plt_bounds = np.array((5, 5, 5))
 
         scale_factor = plt_bounds / max_obj_p
         # draw objects
-        for obj in self.objects:
+        for name, obj in self.objects.items():
             # scale object position so entire scene can be viewed easily
             
             obj_center_plot = obj.position * scale_factor
+
+            obj_center_plot[2] = np.clip(obj_center_plot[2], 0.5, 5)
         
             # move obj to scaled position
             obj_plot = pv.PolyData(obj).copy()
@@ -772,7 +779,7 @@ class Scene():
             # show speed and range
             plotter.add_point_labels(
                 [obj_center_plot],
-                [obj.name + "\n" + pos_label + "\n" + v_label],
+                [name + "\n" + pos_label + "\n" + v_label],
                 font_size=12,
                 point_size=0,
                 shape=None,
@@ -780,8 +787,19 @@ class Scene():
             )
 
             if interaction is not None:
-                obj_plot.cell_data["Ms"] = conv.db20_lin(np.linalg.norm(obj.Ms[interaction], axis=-1)) 
-                obj_plot.cell_data["Js"] = conv.db20_lin(np.linalg.norm(obj.Js[interaction], axis=-1)) 
+                if polarization is not None:
+
+                    Ms_pol = obj.Ms[interaction].sel(polarization=polarization)
+                    Js_pol = obj.Js[interaction].sel(polarization=polarization)
+
+                else:
+                    Ms_pol = np.linalg.norm(obj.Ms[interaction], axis=-1)
+                    Js_pol = np.linalg.norm(obj.Js[interaction], axis=-1)
+   
+                obj_plot.cell_data["Ms"] = conv.db20_lin(Ms_pol) 
+                obj_plot.cell_data["Js"] = conv.db20_lin(Js_pol) 
+                obj_plot.cell_data["Ms_deg"] = np.angle(Ms_pol, deg=True) 
+                obj_plot.cell_data["Js_deg"] = np.angle(Js_pol, deg=True) 
 
                 plotter.add_mesh(obj_plot, cmap=cmap, scalars=scalars, clim=clim, opacity=1)
 
