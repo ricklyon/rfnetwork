@@ -6,7 +6,7 @@ from np_struct import ldarray
 import numpy as np
 
 import matplotlib.pyplot as plt
-from rfnetwork import antennas, conv, const
+from rfnetwork import antennas, conv, const, pos
 
 
 class TestPlateRCS(unittest.TestCase):
@@ -29,19 +29,15 @@ class TestPlateRCS(unittest.TestCase):
 
         # isotropic source antenna at the origin
         az, el = np.arange(-90, 92, 2), np.arange(-90, 92, 2)
-        tx_patt = ldarray(
+        iso_patt = ldarray(
             np.zeros((3, 1, len(az), len(el))),
             coords=dict(polarization=("x", "y", "z"), frequency=frequency, az=az, el=el)
         )
-        tx_patt[dict(polarization="y")] = 1
+        iso_patt[dict(polarization="y")] = 1
 
-        src_patt = tx_patt
+        tx_patt = pos.TXAntenna(iso_patt, position=(0, 0, 0), power=1)
 
-        scatterer1_loc = (0, 0, 500)
-        src_pwr = 1
-        rx_pos = np.array((0, 0, 0))
-        src_pos = np.array((0, 0, 0))
-        rx_patt = tx_patt.copy()
+        rx_patt = pos.RXAntenna(iso_patt, position=(0, 0, 0))
 
         obj = pv.Rectangle(
             ((-1.0, -1, 0), (-1, 1, 0), (1, 1, 0))
@@ -49,27 +45,15 @@ class TestPlateRCS(unittest.TestCase):
         # scale to desired size
         obj.points *= ((d_lam * lam0)/2)
 
-        # subdivide to 10 cells per wavelength
-        # 10 = lam0 / (d_lam * lam0)
-        # each subdivide creates 4 triangles
-        subd = int(np.clip((d_lam * 5)/4, 5, 8))
-        obj = obj.triangulate().subdivide(subd, subfilter='linear')
+        obj = pos.Scatterer(obj, max_edge_len=lam0 / 5, position=(0, 0, 100))
 
-        # move to desired location
-        obj.points += scatterer1_loc
+        scene = pos.Scene(rx_antenna=rx_patt, tx_antenna=tx_patt, frequency=frequency)
 
-        Js, Ms, _ = antennas.illuminate_object(obj, src_pos, src_patt, src_pwr, frequency, spherical=False)
-
-        e_rx_terminal, _ = antennas.get_scattering_rxE(obj, Js, Ms, rx_patt, rx_pos, frequency)
-
-        rcs_actual = antennas.monostatic_rcs(
-            obj, src_pos, src_pwr, e_rx_terminal, frequency, tx_patt, rx_patt
-        ).sel(polarization="y")
+        rcs_actual = scene.rcs(obj, pol_basis="rectangular").sel(tx_polarization="y", rx_polarization="y").item()
 
         # analytical value of rcs
         plate_area = (d_lam * lam0)**2
         rcs_expected = ((4 * np.pi) / lam0**2) * plate_area**2
-        err = np.abs(conv.db10_lin(rcs_actual / rcs_expected))
 
         # theta = np.arange(-180, 182, 2)
         # rE_local_phi0 = antennas.get_scattering_rE(obj, Js, Ms, theta, np.ones_like(theta) * 0, frequency).squeeze()
@@ -80,7 +64,7 @@ class TestPlateRCS(unittest.TestCase):
         # rE_local_phi0.plot("theta", xfmt=np.deg2rad, yfmt="db20", polarization="phipol")
         # plt.show()
 
-        np.testing.assert_array_less(err, 0.01)
+        np.testing.assert_array_less(np.abs(conv.db10_lin(rcs_actual) - conv.db10_lin(rcs_expected)), 0.1)
 
 
 

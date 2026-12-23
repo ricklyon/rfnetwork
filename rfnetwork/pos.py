@@ -241,12 +241,6 @@ class Scatterer(pv.PolyData):
 
         result = result.clean()
 
-        result = result.compute_normals(
-            consistent_normals=True,
-            auto_orient_normals=True,
-            inplace=False
-        )
-
         # pv.PolyData.__new__ doesn't use the obj argument to initialize the mesh. 
         # PyVista's PolyData constructor logic lives in __init__, not __new__.
 
@@ -549,8 +543,8 @@ class Scene():
         self, 
         rx_antenna: RXAntenna, 
         tx_antenna: TXAntenna, 
-        objects: List[Scatterer], 
         frequency: float, 
+        objects: List[Scatterer] = list(),
         ground_plane: bool = False
     ):
         """
@@ -650,7 +644,7 @@ class Scene():
 
     def rcs(
         self,
-        obj: pv.PolyData,
+        obj: Scatterer,
         pol_basis: str = "spherical"
     ):
         """
