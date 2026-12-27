@@ -95,7 +95,8 @@ time = 0
 
 
 
-model = scene.generate_channel_model(time=0, n_interactions=2)
+scene.illuminate(time=0, n_interactions=2)
+model = scene.receive()
 model.plot("td_ns", yfmt="db20", marker=".", ymin=-200)
 
 

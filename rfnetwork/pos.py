@@ -565,13 +565,17 @@ class Scene():
 
         self.objects = {obj.name: obj for obj in objects}
 
+        # current time of all objects
+        self.time = 0
+
         # check for duplicate names
         if len(self.objects) < len(objects):
             raise ValueError("Objects must have unique names.")
 
-    def generate_channel_model(self, time: float = 0, n_interactions: int = 0, from_object: str = None):
+
+    def illuminate(self, time: float = 0, n_interactions: int = 0):
         """
-        Compute complex e-field values returned from scene. 
+        Illuminate all objects in the scene from the TX antenna.
 
         Parameters
         ----------
@@ -585,8 +589,7 @@ class Scene():
         """
 
         n_interactions_w_tx = n_interactions + len(self.tx_ant)
-
-        recv_objects = self.objects.values() if from_object is None else [self.objects[from_object]]
+        self.time = time
 
         # TODO: use dot product of position vectors to mask faces that are blocked, 
         # do this during the transmit step first, then work on interactions
@@ -601,10 +604,11 @@ class Scene():
             for src in self.tx_ant:
                 obj.illuminate(src)
 
-        # pick an object to act as a source
+        # objects that can act as a source
         obj_sources = [obj_src for obj_src in self.objects.values() if obj_src.use_as_source]
 
-        # number of interactions does not include transmit source
+        # Propagate fields from source objects to the other objects in the scene. 
+        # The number of interactions on each object. does not include transmit source
         for n in range(n_interactions):
             for obj_src in obj_sources:
                 # objects that have interaction slots open
@@ -613,9 +617,25 @@ class Scene():
                 for obj in obj_open_slots:
                     obj.illuminate(obj_src, interaction=n)
 
+
+    def receive_from_scatterer(self, obj: str):
+        """
+        Compute complex e-field values returned from a single object in the scene.s
+        """
+        return self.rx_ant.receive_from_scatterer(self.objects[obj])
+
+
+    def receive(self):
+        """
+        Compute complex e-field values returned from all objects in the scene. 
+        """
+
+        if any([obj.frequency is None for obj in self.objects.values()]):
+            raise RuntimeError("Scene must be illuminated before receive() can be called.")
+
         e_at_rx = []
         # propagate scattering fields back to the receiver
-        for i, obj in enumerate(recv_objects):
+        for i, obj in enumerate(self.objects.values() ):
             # propagate the scattered fields back to the RX antennas
             e_at_rx += [self.rx_ant.receive_from_scatterer(obj).transpose(("td_ns", ...))]
 
@@ -636,7 +656,8 @@ class Scene():
 
         channel_model = ldarray(
             summed,
-            coords = {cat_dim: unique_coords, **{k: v for k, v in tuple(e_at_rx[0].coords.items())[1:]}}
+            coords = {cat_dim: unique_coords, **{k: v for k, v in tuple(e_at_rx[0].coords.items())[1:]}},
+            attrs = dict(time=self.time)
         )
 
         return channel_model
