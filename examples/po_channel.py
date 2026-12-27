@@ -38,14 +38,19 @@ tx_ant = rfn.pos.TXAntenna(
     power = 1
 )
 
-
-rx_ant = rfn.pos.RXAntenna(
-    ldarray.load(dir_ / "data/vivaldi_antenna_patt.npy"), 
-    position = (0, 0, 0),
-)
-
 frequency = tx_ant.frequency[0]
 lam0 = rfn.const.c0 / frequency
+
+rx_patt = ldarray.load(dir_ / "data/vivaldi_antenna_patt.npy")
+
+pos = ldarray([(lam0 / 2, 0, 0), (0, 0, 0), (-lam0/2, 0, 0)], coords=dict(ele=(0, 1, 2), axis=("x", "y", "z")))
+
+rx_ant = rfn.pos.RXAntenna(
+    rfn.antennas.translate(rx_patt, pos), 
+    position = pos,
+)
+
+
 # xyz location of sphere in meters
 
 radius = 0.1
@@ -65,7 +70,7 @@ obj2 = rfn.pos.Scatterer(
     spherical=True,
     small = False,
     max_edge_len=lam0 / 5,
-    position = (100, 0, 250),
+    position = (400, 0, 250),
     use_as_source=True,
     name="obj2"
 )
@@ -76,10 +81,11 @@ self = scene
 n_interactions = 2
 time = 0
 
+scene.illuminate(time=0, n_interactions=2)
+model = scene.receive()
 
-model = scene.generate_channel_model(time=0, n_interactions=2)
-
-model.plot("td_ns", yfmt="db20", marker=".")
+model.plot("td_ns", yfmt="deg", marker=".", polarization="y")
+plt.legend()
 
 scene.render(interaction=1, scalars="Ms")
 
