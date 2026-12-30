@@ -15,7 +15,7 @@ class TXAntenna(ldarray):
     Antenna with far-field pattern defined in az/el coordinate frame.
     """
 
-    def __new__(cls, pattern: ldarray, position: tuple, power: float = 1):
+    def __new__(cls, pattern: ldarray, position: tuple, power: float = 1, name: str = "_src_"):
 
         # Todo: convert to azel/rectangular
         # antennas.pattern_spherical2rectangular
@@ -40,13 +40,21 @@ class TXAntenna(ldarray):
         # vertical currents remain in the same direction (y-pol)
         # horizontal currents parallel to ground flip direction in the image
         im_patt = dcopy(self)
-        im_patt[dict(polarization="x")] = -im_patt.sel(polarization="x")
-        im_patt[dict(polarization="z")] = -im_patt.sel(polarization="z")
-        im_patt = np.flip(im_patt, axis="el")
-        im_pos = np.array(self.pos)
+
+        basis = antennas.get_polarization_basis(im_patt.polarization[0])
+        im_patt_rect = antennas.project_polarization(im_patt, "rectangular")
+
+
+        im_patt_rect[dict(polarization="x")] = -im_patt_rect.sel(polarization="x")
+        im_patt_rect[dict(polarization="z")] = -im_patt_rect.sel(polarization="z")
+        im_patt_rect = np.flip(im_patt, axis="el")
+
+        # convert back to original polarization
+        im_patt_basis = antennas.project_polarization(im_patt_rect, basis)
+        im_pos = np.array(self.position)
         im_pos[1] *= -1
 
-        return TXAntenna(im_patt, im_pos, pwr=self.pwr, name=self.name + "_im")
+        return TXAntenna(im_patt_basis, im_pos, power=self.power, name=self.name + "_im")
 
 
 
@@ -73,7 +81,7 @@ class RXAntenna(ldarray):
         if not isinstance(position, ldarray):
             position = ldarray(position, coords=dict(axis=("x", "y", "z")))
 
-        ele_keys = [k for k in position.coords if k not in ("axis")]
+        ele_keys = [k for k in position.coords.keys() if k not in ("axis")]
         self.position = position.transpose((..., "axis"))
 
         if len(ele_keys) > 1:
@@ -143,7 +151,7 @@ class RXAntenna(ldarray):
         # add coordinates that map to each element
         interp_coords[self.ele_key] = self.coords[self.ele_key]
         
-        rx_patt_incident = self.sel(frequency=frequency).interpolate(**interp_coords, flat=True)
+        rx_patt_incident = antennas.project_polarization(self, "rectangular").sel(frequency=frequency).interpolate(**interp_coords, flat=True)
 
         # rename the flattened interp coord back to the name matching the rE_at_rx array
         interp_key = list(rx_patt_incident.coords.keys())[-1]
