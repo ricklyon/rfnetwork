@@ -94,21 +94,23 @@ class RXAntenna(ldarray):
     def receive_from_scatterer(
         self, 
         obj: Scatterer,
+        polarization: str = None
     ):
         """
         Compute received field at the terminals of an RX antenna, from a scattering object.
         Parameters
         ----------
         obj: Scatterer
-            scattering pyvista object with n_cells, cell sizes must be sufficiently small 
-            (around 1/10th of wavelength) for good results.
+            scattering pyvista object
+        polarization: str, optional
+            optional polarization in the coordinate frame of the antenna. If not provided, result is in rectangular
+            polarization basis.
+            
         Returns
         -------
         e_field: ldarray
             e-field values. labeled numpy array with dimensions (polarization, frequency). Values are normalized so
             that taking the square will give the power at the RX antenna terminal.
-        r: ldarray
-            propagation distance in meters from center of scatterer to rx antenna
             
         """
         frequency = obj.frequency
@@ -154,11 +156,15 @@ class RXAntenna(ldarray):
 
         # add coordinates that map to each element
         interp_coords[self.ele_key] = self.coords[self.ele_key]
-        
+
+        # use rectangular pol basis because the vectors are the same from the scatterer coordinate frame and the rx antenna
         rx_patt_incident = antennas.project_polarization(self, "rectangular").sel(frequency=frequency).interpolate(**interp_coords, flat=True)
 
-        # rename the flattened interp coord back to the name matching the rE_at_rx array
+        # rename interpolated coord to just azel (or phitheta)
         interp_key = list(rx_patt_incident.coords.keys())[-1]
+        interp_sp_key = interp_key.replace(self.ele_key, "")
+
+        # rename interpolated coord element key
         rx_patt_incident = rx_patt_incident.rename(**{interp_key: self.ele_key})
 
         # effective voltage area of rx antenna
@@ -173,6 +179,14 @@ class RXAntenna(ldarray):
         # increment time delay from scatterer to rx antenna. Use distance to center element,
         # the phase captures the residual propagation delay between channels.
         e_rx_terminal.coords["td_ns"] += (obj_rx_center_r / const.c0) * 1e9
+
+        # convert to desired polarization, basis is defined in teh rx antenna coordinate frame
+        if polarization is not None:
+            basis = antennas.get_polarization_basis(polarization)
+            # change ele key to spatial name so the polarization can be projected properly
+            e_rx_terminal = antennas.project_polarization(e_rx_terminal.rename(**{self.ele_key: interp_sp_key}), basis).sel(polarization=[polarization])
+            # rename back to ele key
+            e_rx_terminal = e_rx_terminal.rename(**{interp_sp_key: self.ele_key})
 
         return e_rx_terminal
     
@@ -640,7 +654,7 @@ class Scene():
         return self.rx_ant.receive_from_scatterer(self.objects[obj])
 
 
-    def receive(self):
+    def receive(self, polarization: str = None):
         """
         Compute complex e-field values returned from all objects in the scene. 
         """
@@ -652,7 +666,7 @@ class Scene():
         # propagate scattering fields back to the receiver
         for i, obj in enumerate(self.objects.values() ):
             # propagate the scattered fields back to the RX antennas
-            e_at_rx += [self.rx_ant.receive_from_scatterer(obj).transpose(("td_ns", ...))]
+            e_at_rx += [self.rx_ant.receive_from_scatterer(obj, polarization).transpose(("td_ns", ...))]
 
         # concatenate interactions from all objects
         cat_dim = "td_ns"
