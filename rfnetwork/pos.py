@@ -376,7 +376,9 @@ class Scatterer(pv.PolyData):
         # face
         if isinstance(src, TXAntenna):
             gain_at_faces = src.sel(frequency=self.frequency).interpolate(az=obj_az, el=obj_el, flat=True)
-            e_inc = gain_at_faces * np.sqrt(src.power * (2 * eta0 / (4 * np.pi * obj_src_r**2))) * np.exp(-1j * beta * obj_src_r)
+            r_phs = np.sqrt(src.power * (2 * eta0 / (4 * np.pi * obj_src_r**2))) * np.exp(-1j * beta * obj_src_r)
+
+            e_inc = gain_at_faces.squeeze("azel") * ldarray(r_phs, coords=dict(azel=range(len(obj_src_r))))
             # expand td_ns dimension
             e_inc = e_inc.expand(td_ns = 0)
         # if source is scatterer
