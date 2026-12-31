@@ -117,8 +117,12 @@ class RXAntenna(ldarray):
 
         # vector from center of scatterer to rx antennas
         obj_rx_p = self.position - obj.position
+        # vector from center of scatterer to center rx antenna
+        obj_rx_center_p = np.mean(self.position, axis=0) - obj.position
         # distance from scatterer to antenna
         obj_rx_r = np.linalg.norm(obj_rx_p, axis=-1)
+        # distance from scatterer to center antenna
+        obj_rx_center_r = np.linalg.norm(obj_rx_center_p, axis=-1)
         # normalized uvw position of rx antenna from the local coordinate frame of scatterer
         obj_rx_v = obj_rx_p / obj_rx_r
 
@@ -166,8 +170,9 @@ class RXAntenna(ldarray):
         # power density is |E|^2 / (2 eta0). Divide by sqrt(2 eta0) so the squared result is the received power.
         e_rx_terminal = eff_area_rx * e_inc_rx / np.sqrt(2 * const.eta0)
 
-        # increment time delay from scatterer to rx antenna
-        e_rx_terminal.coords["td_ns"] += (obj_rx_r / const.c0) * 1e9
+        # increment time delay from scatterer to rx antenna. Use distance to center element,
+        # the phase captures the residual propagation delay between channels.
+        e_rx_terminal.coords["td_ns"] += (obj_rx_center_r / const.c0) * 1e9
 
         return e_rx_terminal
     
@@ -785,8 +790,8 @@ class Scene():
         tx_render.points += self.tx_ant[0].position
         plotter.add_mesh(tx_render, color="tan")
 
-        # maximum distance of any object
-        max_obj_p = np.max([np.linalg.norm(obj.position) for obj in self.objects.values()])
+        # maximum distance of any object in each axis
+        max_obj_p = np.max(np.abs([obj.position for obj in self.objects.values()]), axis=0)
 
         plt_bounds = np.array((5, 5, 5))
 
@@ -845,8 +850,9 @@ class Scene():
             plotter.add_mesh(gnd,  color="green", opacity=0.5, scalars="values", show_scalar_bar=False, cmap="grey")
 
         cpos = pv.CameraPosition(
-            (-6.6655, 3.5092, -3.4615), (0.9284, 0.0000, 2.3215), (0.2694, 0.9385, 0.2157)
+            (-7.3, 3, -11.2), (0, 3, 3.8), (0, 1, 0)
         )
         plotter.camera_position = cpos
         plotter.add_axes()
-        plotter.show()
+
+        return plotter
