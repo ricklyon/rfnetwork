@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 import matplotlib.pyplot as plt
 import rfnetwork as rfn
 from rfnetwork import antennas
+import matplotlib.image as mpimg
 
 from pathlib import Path
 
@@ -103,3 +104,51 @@ ax.set_xlabel(f"$2\pi r / \lambda$")
 ax.set_ylabel("RCS / $\pi r^2$")
 
 ax.plot([2 * np.pi * radius_list / lam0], [rcs[:, 1, 1] / (np.pi * (radius_list)**2)], marker=".")
+
+
+
+# %%
+# RCS Pattern
+# -----------
+
+# use simple plane model
+
+rot = Rotation.from_euler("xy", (-90, 180), degrees=True)
+
+plane = rfn.pos.Scatterer(
+    pv.examples.load_airplane(), rotation=rot, position=(0, 50, 200), scale=0.5, name="plane", max_edge_len=lam0/4
+)
+plane.plot()
+scene = rfn.pos.Scene(rx_antenna=rx_ant, tx_antenna=tx_ant, objects=[plane], frequency=frequency)
+
+rcs = scene.rcs(plane, pol_basis="rectangular").squeeze()
+
+plane.rotate_around_center(Rotation.from_euler("y", 45, degrees=True))
+plane.plot()
+
+scene.render().show()
+
+phi_step = 1
+phi = np.arange(-180, 181, 1)
+rcs = []
+
+for ph in phi:
+    print(f"angle: {ph:.1f}")
+    plane.rotate_around_center(Rotation.from_euler("y", ph, degrees=True))
+    rcs.append(scene.rcs(plane, pol_basis="rectangular").squeeze()[1, 1])
+
+rcs = ldarray(rcs, coords=dict(phi=phi))
+
+img = mpimg.imread('data/plane_img.png')
+# make white pixels transparent
+img[img[:, :, :3].mean(axis=2) > 0.95, 3] = 0
+
+fig, ax = plt.subplots(subplot_kw=dict(projection="polar"))
+ax.imshow(img, extent=(0.2, 0.8, 0.2, 0.8),
+          transform=ax.transAxes, alpha=0.8)
+
+rcs.plot("phi", yfmt="db10", xfmt=lambda x: np.deg2rad(x), ylabel="dBsm", xlabel=r"$\phi$")
+plt.show()
+
+
+
