@@ -199,6 +199,7 @@ class Scatterer(pv.PolyData):
         position: tuple = None,
         rotation: Rotation = None,
         velocity: tuple = None,
+        scale: float = 1,
         small: bool = False, 
         spherical: bool = False, 
         max_edge_len: float = None,
@@ -237,6 +238,7 @@ class Scatterer(pv.PolyData):
         spherical: bool = False, 
         position: tuple = None,
         rotation: Rotation = None,
+        scale: float = None,
         velocity: tuple = None, 
         max_edge_len: float = None,
         max_interactions: int = 1,
@@ -247,6 +249,14 @@ class Scatterer(pv.PolyData):
         super().__init__(obj, **kwargs)
 
         result = self.triangulate().clean()
+
+        if scale is not None:
+            # center object
+            result.points -= np.average(result.points, axis=0)
+            # first scale so maximum dimension is 1 meter
+            result.points /= np.max(np.abs(result.points))
+            # then scale to desired size
+            result.points *= scale
 
         if max_edge_len:
             result = result.subdivide_adaptive(max_edge_len=max_edge_len,  max_n_passes=10)
@@ -289,6 +299,8 @@ class Scatterer(pv.PolyData):
         self.use_as_source = use_as_source
         self.name = name
 
+        self._current_rot = None
+
         if velocity is None:
             self.velocity = np.array((0, 0, 0))
         else:
@@ -303,6 +315,29 @@ class Scatterer(pv.PolyData):
         self.points -= (self.position - self.base_position)
         # move from time 0 to desired time
         self.points += (self.velocity * time)
+
+    def rotate_around_center(self, rotation: Rotation):
+        """
+        Rotate scatterer around its center position.
+        """
+        # undo the last rotation to restore the object to its original orientation, rotation is
+        # relative to the baseline orientation.
+        self.reset_rotation()
+        self.rotate(rotation, inplace=True, point=self.position)
+
+        # save rotation so object can be restored to original orientation later if needed
+        self._current_rot = rotation
+        self.reset_currents()
+
+    def reset_rotation(self):
+        """
+        Restore object to original rotation, undoes any 'rotate_around_center` calls.
+        """
+        if self._current_rot:
+            self.rotate(self._current_rot.inv(), inplace=True, point=self.position)
+
+            self._current_rot = None
+            self.reset_currents()
     
     def reset_currents(self):
         # magnetic and electric surface current density on each face
